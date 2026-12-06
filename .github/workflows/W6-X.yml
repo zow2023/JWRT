@@ -20,6 +20,10 @@ on:
         description: '本次结果不回写缓存 (true/false)'
         required: false
         default: 'false'
+      cache_epoch:
+        description: '手动把缓存 key 的 epoch 换一个值，强制丢掉 target 缓存（留空用文件里的默认值）'
+        required: false
+        default: ''
       cache_build_dir:
         description: '缓存 staging_dir/target-* 与 build_dir/target-*，实现增量编译 (true/false)'
         required: false
@@ -44,9 +48,10 @@ env:
 
   CACHE_PREFIX: openwrt-w6-x-cache-openwrt
   CACHE_RETENTION_DAYS: '7'
-  # 手工版本号：只要改动了不进 hash 内联逻辑的东西，把它 +1。
-  # [fix 8] 内核 config-* 已并入 BUILD_TAG，这一项现在只用于「想强制全员冷编」时的紧急开关。
-  CACHE_EPOCH: '1'
+  # 手工版本号：.config 已按需求移出 BUILD_TAG，所以改包选择 / 包选项之后
+  # 要么把这里 +1，要么在触发时填 cache_epoch 输入，否则会命中旧 target 缓存。
+  # （内核 config-* 和主源码树仍然参与 key，那两类改动会自动失效。）
+  CACHE_EPOCH: ${{ github.event.inputs.cache_epoch || '1' }}
 
   # 增量编译开关（workflow_dispatch 可覆盖；repository_dispatch 走默认 true）
   CACHE_BUILD_DIR: ${{ github.event.inputs.cache_build_dir || 'true' }}
@@ -187,7 +192,7 @@ jobs:
         run: make defconfig
 
       # 两级 key：工具链 key 只认 tools/ + toolchain/ 的 tree 哈希与工具链选项；
-      # build key 认整份 .config + 所有 feed 的真实 commit + diy 脚本内容 + 内核 config-*。
+      # build key 认主源码树 + feed 的真实 commit + 内核 config-* + diy 脚本 / feeds.conf / files（不含 .config）。
       # 这样 feed 或包选择变化只丢 target 缓存，工具链缓存仍然命中。
       #
       # 注意（有意为之的取舍）：TOOLCHAIN_TAG 不含 FEEDS_HASH，所以 feeds 更新后
@@ -210,7 +215,19 @@ jobs:
           )"
           TOOLCHAIN_TAG="${CACHE_PREFIX}-${CACHE_SCOPE}-${TOOLCHAIN_SOURCE_HASH}-${TOOLCHAIN_CONFIG_HASH}"
 
+          # 主源码树（package / target / include / scripts）—— 原 key 里完全没有它，
+          # x-wrt 分支上一旦有包或内核相关提交，target 缓存会命中旧对象而静默不重编。
+          SOURCE_HASH="$(
+            { git rev-parse HEAD:package HEAD:target HEAD:include HEAD:scripts; } | sha256sum | cut -c1-12
+          )"
+          # .config 只进日志和报告，不参与 key（按需求：改包选择不再丢掉 target 缓存）
           CONFIG_HASH="$(sha256sum .config | cut -c1-12)"
+          KERNEL_CFG_HASH="$(
+            find target/linux -name 'config-*' -type f -print0 2>/dev/null \
+              | LC_ALL=C sort -z \
+              | xargs -0 -r sha256sum 2>/dev/null \
+              | sha256sum | cut -c1-12
+          )"
           FEEDS_HASH="$(
             {
               for d in feeds/*/; do
@@ -220,27 +237,18 @@ jobs:
               git -C feeds/packages/lang/rust rev-parse HEAD 2>/dev/null || echo "nogit:rust"
             } | LC_ALL=C sort | sha256sum | cut -c1-12
           )"
-          # [fix 8] 内核 config-* 是工作树里的改动，不在 .config 也不在 git HEAD 里，
-          # 单独算一份，改了它就自动换 BUILD_TAG，不用再手工 +1 CACHE_EPOCH。
-          KERNEL_CFG_HASH="$(
-            find target/linux -name 'config-*' -type f -print0 2>/dev/null \
-              | LC_ALL=C sort -z \
-              | xargs -0 -r sha256sum 2>/dev/null \
-              | sha256sum | cut -c1-12
-          )"
-          # [fix 7] feeds.conf 前面已经被 mv 进 openwrt，原路径 sha256 恒失败；
-          # 改 hash 工作树里那份（openwrt/feeds.conf.default）。
+          # [fix 7] feeds.conf / files 前面已经被 mv 进 openwrt，所以 hash 工作树里那份。
+          # .config 已从 key 里移除，这里也不再计入。
           LOCAL_HASH="$(
-            { sha256sum .config 2>/dev/null || true
-              sha256sum feeds.conf.default 2>/dev/null || true
+            { sha256sum feeds.conf.default 2>/dev/null || true
               sha256sum "$GITHUB_WORKSPACE/$DIY_P1_SH" 2>/dev/null || true
               sha256sum "$GITHUB_WORKSPACE/$DIY_P2_SH" 2>/dev/null || true
               find files -type f -print0 2>/dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum 2>/dev/null || true
             } | LC_ALL=C sort | sha256sum | cut -c1-12
           )"
-          BUILD_TAG="${CACHE_PREFIX}-build-${CACHE_SCOPE}-${CACHE_EPOCH}-${TOOLCHAIN_SOURCE_HASH}-${CONFIG_HASH}-${FEEDS_HASH}-${KERNEL_CFG_HASH}-${LOCAL_HASH}"
+          BUILD_TAG="${CACHE_PREFIX}-build-${CACHE_SCOPE}-${CACHE_EPOCH}-${TOOLCHAIN_SOURCE_HASH}-${SOURCE_HASH}-${FEEDS_HASH}-${KERNEL_CFG_HASH}-${LOCAL_HASH}"
 
-          for v in CACHE_SCOPE TOOLCHAIN_SOURCE_HASH TOOLCHAIN_CONFIG_HASH TOOLCHAIN_TAG CONFIG_HASH FEEDS_HASH KERNEL_CFG_HASH LOCAL_HASH BUILD_TAG; do
+          for v in CACHE_SCOPE TOOLCHAIN_SOURCE_HASH TOOLCHAIN_CONFIG_HASH TOOLCHAIN_TAG SOURCE_HASH CONFIG_HASH FEEDS_HASH KERNEL_CFG_HASH LOCAL_HASH BUILD_TAG; do
             echo "${v}=${!v}" >> "$GITHUB_ENV"
             echo "${v}=${!v}"
           done
@@ -607,7 +615,7 @@ jobs:
           gh release delete "$BUILD_TAG" -R "$GITHUB_REPOSITORY" -y --cleanup-tag || true
           gh release create "$BUILD_TAG" -R "$GITHUB_REPOSITORY" --latest=false \
             --title "OpenWrt target build cache (W6)" \
-            --notes "tag=${BUILD_TAG} config=${CONFIG_HASH} feeds=${FEEDS_HASH} kernel=${KERNEL_CFG_HASH} date=$(date -u +%FT%TZ)" \
+            --notes "tag=${BUILD_TAG} feeds=${FEEDS_HASH} epoch=${CACHE_EPOCH} date=$(date -u +%FT%TZ)" \
             target.tar.zst-*
 
       - name: Cache report
@@ -624,6 +632,9 @@ jobs:
             echo "| Build tag | \`${BUILD_TAG:-n/a}\` |"
             echo "| 工具链命中 | ${TOOLCHAIN_EXISTS:-n/a} |"
             echo "| target 增量命中 | ${BUILD_EXISTS:-n/a} |"
+            echo "| 主源码树 hash（参与 key） | \`${SOURCE_HASH:-n/a}\` |"
+            echo "| .config hash（不参与 key） | \`${CONFIG_HASH:-n/a}\` |"
+            echo "| 内核 config hash（参与 key） | \`${KERNEL_CFG_HASH:-n/a}\` |"
             echo "| .ccache 体积 | $(du -sh .ccache 2>/dev/null | cut -f1) |"
             echo ""
             echo '```'
