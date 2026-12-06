@@ -63,9 +63,10 @@ env:
   CCACHE_SLOPPINESS: 'time_macros,include_file_mtime,include_file_ctime,locale'
   CCACHE_LOG: /workdir/ccache.log
 
-  # Rust feed：**强烈建议**改成 40 位 commit SHA 彻底杜绝上游漂移
+  # Rust feed：该仓库只有 main 这一个分支（没有 master），这里直接钉 40 位 SHA。
+  # 想跟上游就把下面换成 'main'；钉 SHA 可彻底杜绝上游漂移。
   RUST_FEED_URL: https://github.com/sbwml/packages_lang_rust.git
-  RUST_FEED_REF: 'master'
+  RUST_FEED_REF: 'ecc87835376d16ffdee37d1fc674189667f04c56'
 
   MARKER: /workdir/.cache_restore_marker
 
@@ -139,12 +140,14 @@ jobs:
           # build_dir/hostpkg/rust-* 复建（rust 一次编译 30min 级别）
           git init -q feeds/packages/lang/rust
           git -C feeds/packages/lang/rust remote add origin "$RUST_FEED_URL"
-          if git -C feeds/packages/lang/rust fetch -q --depth 1 origin "$RUST_FEED_REF"; then
-            git -C feeds/packages/lang/rust checkout -q FETCH_HEAD
-          else
-            rm -rf feeds/packages/lang/rust
-            git clone --depth 1 --branch "$RUST_FEED_REF" "$RUST_FEED_URL" feeds/packages/lang/rust
+          if ! git -C feeds/packages/lang/rust fetch -q --depth 1 origin "$RUST_FEED_REF"; then
+            echo "::warning::ref '${RUST_FEED_REF}' 抓不到, 退回远端默认分支"
+            if ! git -C feeds/packages/lang/rust fetch -q --depth 1 origin HEAD; then
+              echo "::error::rust feed 抓取失败: ${RUST_FEED_URL} (ref=${RUST_FEED_REF})"
+              exit 1
+            fi
           fi
+          git -C feeds/packages/lang/rust checkout -q FETCH_HEAD
           echo "rust feed HEAD: $(git -C feeds/packages/lang/rust rev-parse HEAD)"
           ./scripts/feeds install -f rust
 
