@@ -111,10 +111,13 @@ jobs:
         working-directory: /workdir
         run: |
           set -euo pipefail
-          git clone --depth 1 -b "$REPO_BRANCH" "$REPO_URL" openwrt
-          # [fix 14] 浅克隆没有 tag，OpenWrt 的 git describe 会退化，版本号变成 sha/计数。
-          # 补拉 tag（只取指向已拉取提交的 tag），拿不到也不影响编译。
-          git -C openwrt fetch --depth 1 --tags origin || echo "::warning::tag 拉取失败，版本号可能退化"
+          # x-wrt 远端有 500+ 个 tag，之前那句 `fetch --tags` 会把它们全拉下来
+          # （日志里几百行 [new tag]）。这里 --no-tags 彻底不碰远端 tag，
+          # 需要版本号就在本地给 HEAD 打一个同名 tag，getver.sh 的 describe 自然拿到分支名。
+          git -c advice.detachedHead=false clone -q --depth 1 --no-tags \
+            -b "$REPO_BRANCH" "$REPO_URL" openwrt
+          git -C openwrt tag -f "$REPO_BRANCH" HEAD >/dev/null 2>&1 || true
+          echo "cloned: $(git -C openwrt rev-parse --short HEAD) (${REPO_BRANCH})"
           ln -sf /workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
 
       - name: Load custom feeds
@@ -206,7 +209,11 @@ jobs:
         run: |
           set -euo pipefail
 
-          # [fix 3] 缓存 tag 带上 branch，避免两个分支并发时互相 delete/create 同一个 Release。
+          # [fix 3] 分支名只进 BUILD_TAG，不进 TOOLCHAIN_TAG。
+          # 原因：x-wrt 的分支名就是版本标记，每出一个新 tag 就换一个分支名；
+          # 工具链 tag 一旦带上分支名，源码一升级工具链缓存就整条作废（30~60 分钟白跑）。
+          # 工具链 tag 是内容寻址的（tools 树哈希 + 工具链选项），同名 ⇒ 内容必然相同，
+          # 两个分支并发写同一个 tag 也只是重复上传同样的字节，无害。
           CACHE_SCOPE="$(printf '%s' "$REPO_BRANCH" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-24)"
 
           TOOLCHAIN_SOURCE_HASH="$(
@@ -216,7 +223,7 @@ jobs:
             (grep -E '^(# )?CONFIG_(ARCH|ARCH_64BIT|BIG_ENDIAN|aarch64|arm|mipsel|TARGET_BOARD|TARGET_SUBTARGET|TARGET_mediatek(_[A-Za-z0-9]+)?|TARGET_ARCH_PACKAGES|TARGET_OPTIMIZATION|TARGET_CPU|CPU_TYPE|CPU_SUBTYPE|SOFT_FLOAT|USE_MIPS16|TOOLCHAINOPTS|EXTERNAL_TOOLCHAIN|NATIVE_TOOLCHAIN|EXTERNAL_GCC_VERSION|EXTERNAL_TOOLCHAIN_LIBC_USE_(GLIBC|MUSL)|TOOLCHAIN_(LIBC|PREFIX|ROOT|INC_PATH|LIB_PATH|BIN_PATH)|EXTRA_TARGET_ARCH(_NAME|_OPTS)?|MIPS64_ABI_(N64|N32|O32)|LIBC_USE_(GLIBC|MUSL)|USE_(GLIBC|MUSL)|MUSL_DISABLE_CRYPT_SIZE_HACK|GCC_USE_VERSION_[0-9]+|GCC_USE_GRAPHITE|EXTRA_GCC_CONFIG_OPTIONS|GCC_DEFAULT_(PIE|SSP)|SJLJ_EXCEPTIONS|INSTALL_(GFORTRAN|GCCGO)|BINUTILS_USE_VERSION_[0-9_]+|EXTRA_BINUTILS_CONFIG_OPTIONS|BPF_TOOLCHAIN(_NONE|_PREBUILT|_BUILD_LLVM|_HOST|_HOST_PATH)?|HAS_PREBUILT_LLVM_TOOLCHAIN|USE_LLVM_(HOST|BUILD|PREBUILT)|DWARVES|GDB(_PYTHON)?|NASM)(=.*| is not set)$' .config || true) \
               | LC_ALL=C sort | sha256sum | cut -c1-12
           )"
-          TOOLCHAIN_TAG="${CACHE_PREFIX}-${CACHE_SCOPE}-${TOOLCHAIN_SOURCE_HASH}-${TOOLCHAIN_CONFIG_HASH}"
+          TOOLCHAIN_TAG="${CACHE_PREFIX}-${TOOLCHAIN_SOURCE_HASH}-${TOOLCHAIN_CONFIG_HASH}"
 
           # 主源码树（package / target / include / scripts）—— 原 key 里完全没有它，
           # x-wrt 分支上一旦有包或内核相关提交，target 缓存会命中旧对象而静默不重编。
