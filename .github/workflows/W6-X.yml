@@ -1,4 +1,4 @@
-name: W6-X-OP
+name: W6-PREDATOR-OP
 
 on:
   workflow_dispatch:
@@ -6,7 +6,7 @@ on:
       branch:
         description: 'X-WRT Branch'
         required: true
-        default: '26.04_b202607300654'
+        default: 'v25.12.2'
       ssh:
         description: 'Actions SSH debug'
         required: false
@@ -38,7 +38,7 @@ env:
   REPO_URL: 'https://github.com/immortalwrt/immortalwrt.git'
   # inputs 与 client_payload 双通道：workflow_dispatch 用前者，repository_dispatch 用后者。
   # github.event.inputs 对 repository_dispatch 恒为空，不写第二路就会一直编默认那个日期分支。
-  REPO_BRANCH: '${{ github.event.inputs.branch || github.event.client_payload.branch || ''26.04_b202607300654'' }}'
+  REPO_BRANCH: '${{ github.event.inputs.branch || github.event.client_payload.branch || ''v25.12.2'' }}'
   CLEAN_CACHE: '${{ github.event.inputs.clean_cache || github.event.client_payload.clean_cache || ''false'' }}'
   SKIP_SAVING: '${{ github.event.inputs.skip_saving || github.event.client_payload.skip_saving || ''false'' }}'
   CACHE_EPOCH: '${{ github.event.inputs.cache_epoch || github.event.client_payload.cache_epoch || ''1'' }}'
@@ -50,7 +50,9 @@ env:
   UPLOAD_FIRMWARE: 'true'
   TZ: Asia/Shanghai
   DEBIAN_FRONTEND: noninteractive
-  CACHE_PREFIX: openwrt-w6-x-cache-openwrt
+  # family 用于清理匹配（新旧 tag 都能覆盖），prefix 是实际 tag 前缀；分支只进 BUILD_TAG
+  CACHE_FAMILY: w6-predator-imm
+  CACHE_PREFIX: w6-predator-imm-cache-openwrt
   # 按"最后使用时间"清理：工具链 tag 是跨分支稳定的，按创建时间算会把它误删
   CACHE_RETENTION_DAYS: '30'
   # 手工版本号：.config 已按需求移出 BUILD_TAG，改包选择 / 包选项后
@@ -62,10 +64,6 @@ env:
   CCACHE_MAX_SIZE: '12G'
   CCACHE_SLOPPINESS: 'time_macros,include_file_mtime,include_file_ctime,locale'
   CCACHE_LOG: /workdir/ccache.log
-  # Rust feed：该仓库只有 main 一个分支（没有 master），这里直接钉 40 位 SHA。
-  # 想跟上游就把 RUST_FEED_REF 换成 'main'；钉 SHA 可彻底杜绝上游漂移。
-  RUST_FEED_URL: 'https://github.com/sbwml/packages_lang_rust.git'
-  RUST_FEED_REF: 'ecc87835376d16ffdee37d1fc674189667f04c56'
   MARKER: /workdir/.cache_restore_marker
 
 jobs:
@@ -75,7 +73,7 @@ jobs:
     # 注意同一 group 里排队中的旧 run 仍会被 GitHub 自动取消。
     # group 必须与 env.REPO_BRANCH 用同一套 fallback，否则两种触发方式会并发互踩。
     concurrency:
-      group: w6x-build-${{ github.event.inputs.branch || github.event.client_payload.branch || 'default' }}
+      group: w6-predator-build-${{ github.event.inputs.branch || github.event.client_payload.branch || 'default' }}
       cancel-in-progress: false
     timeout-minutes: 350
     steps:
@@ -257,38 +255,20 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Replace Rust feed with guaranteed CI LLVM
+      # 关掉 rust feed 里的 llvm.download-ci-llvm，避免 CI 去拉官方 LLVM
+      - name: Fix Rust build
         working-directory: /workdir/openwrt
         run: |
           set -e
-          rm -rf feeds/packages/lang/rust
-          # 支持 branch / tag / 40 位 SHA 三种写法；固定 commit 可避免上游漂移造成的
-          # build_dir/hostpkg/rust-* 复建（rust 一次编译 30min 级别）
-          git init -q feeds/packages/lang/rust
-          git -C feeds/packages/lang/rust remote add origin "$RUST_FEED_URL"
-          PINNED=true
-          if ! git -C feeds/packages/lang/rust fetch -q --depth 1 origin "$RUST_FEED_REF"; then
-            PINNED=false
-            echo "::warning::ref '${RUST_FEED_REF}' 抓不到, 退回远端默认分支"
-            if ! git -C feeds/packages/lang/rust fetch -q --depth 1 origin HEAD; then
-              echo "::error::rust feed 抓取失败: ${RUST_FEED_URL} (ref=${RUST_FEED_REF})"
-              exit 1
-            fi
+          RUST_MAKEFILE="feeds/packages/lang/rust/Makefile"
+          if [ -f "$RUST_MAKEFILE" ]; then
+            echo "Disabling Rust remote CI LLVM download."
+            sed -i \
+              's/--set=llvm.download-ci-llvm=true/--set=llvm.download-ci-llvm=false/' \
+              "$RUST_MAKEFILE" || true
+          else
+            echo "::notice::没有 $RUST_MAKEFILE，跳过"
           fi
-          git -C feeds/packages/lang/rust checkout -q FETCH_HEAD
-          RUST_HEAD="$(git -C feeds/packages/lang/rust rev-parse HEAD)"
-          echo "rust feed HEAD: ${RUST_HEAD} (pinned=${RUST_FEED_REF}, match=${PINNED})"
-          # 记进 step summary：钉的 ref 失效时会静默退回默认分支，事后要能对得上
-          {
-            echo "### rust feed"
-            echo ""
-            echo "| 项 | 值 |"
-            echo "| --- | --- |"
-            echo "| 请求的 ref | \`${RUST_FEED_REF}\` |"
-            echo "| 实际 HEAD | \`${RUST_HEAD}\` |"
-            echo "| 是否按 pin 取到 | ${PINNED} |"
-          } >> "$GITHUB_STEP_SUMMARY"
-          ./scripts/feeds install -f rust
 
       - name: Load custom configuration
         run: |
@@ -651,7 +631,7 @@ jobs:
           if [ -d .ccache ]; then pack ccache .ccache; fi
           COMMIT="$(git rev-parse --short HEAD)"
           split_archives /tmp/cacheout
-          ensure_release "$TOOLCHAIN_TAG" "OpenWrt build cache (W6)" \
+          ensure_release "$TOOLCHAIN_TAG" "OpenWrt build cache (Predator W6 immortalwrt)" \
             "tag=${TOOLCHAIN_TAG} commit=${COMMIT} date=$(date -u +%FT%TZ)"
           cd /tmp/cacheout
           if [ "$HOST_CHANGED" = "true" ]; then sync_prefix "$TOOLCHAIN_TAG" toolchain || true; fi
@@ -662,7 +642,7 @@ jobs:
           rm -rf /tmp/cacheout
           echo "===== 清理过期缓存 Release（按最后使用时间）====="
           for tag in $(gh release list -R "$GITHUB_REPOSITORY" --json tagName --limit 1000 \
-                        -q '.[].tagName' | grep -E "^${CACHE_PREFIX}-" || true); do
+                        -q '.[].tagName' | grep -F "${CACHE_FAMILY}" || true); do
             if [ "$tag" = "$TOOLCHAIN_TAG" ] || [ "$tag" = "$BUILD_TAG" ]; then
               continue
             fi
@@ -704,7 +684,7 @@ jobs:
             echo "::warning::target 归档缺 staging_dir/target-*, 不发布"; exit 0
           fi
           split_archives /tmp/cacheout
-          ensure_release "$BUILD_TAG" "OpenWrt target build cache (W6)" \
+          ensure_release "$BUILD_TAG" "OpenWrt target build cache (Predator W6 immortalwrt)" \
             "tag=${BUILD_TAG} feeds=${FEEDS_HASH} epoch=${CACHE_EPOCH} date=$(date -u +%FT%TZ)"
           cd /tmp/cacheout
           sync_prefix "$BUILD_TAG" target || true
@@ -716,7 +696,7 @@ jobs:
         working-directory: /workdir/openwrt
         run: |
           {
-            echo "### W6-X-OP 缓存报告"
+            echo "### W6-PREDATOR-OP 缓存报告"
             echo ""
             echo "| 项目 | 值 |"
             echo "| --- | --- |"
