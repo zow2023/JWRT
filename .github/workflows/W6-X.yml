@@ -105,7 +105,7 @@ jobs:
           sudo timedatectl set-timezone "$TZ"
           sudo mkdir -p /workdir
           sudo install -o "$USER" -g "$USER" -d /workdir
-          df -hT /workdir
+          df -hT / /workdir
 
       # 缓存 Release 的共用函数：不先删后建、坏包丢弃、按最后使用时间记账
       - name: Write cache helper library
@@ -127,13 +127,18 @@ jobs:
 
           # 记录一次使用：清理按"最后使用时间"判断，命中缓存也要让它变新
           touch_release() {
-            local tag="$1" body
+            local tag="$1" body notes_file
             release_exists "$tag" || return 0
+            notes_file="$(mktemp)"
             body="$(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json body -q .body 2>/dev/null || true)"
-            body="$(printf '%s\n' "$body" | grep -v '^last-used ' || true)"
-            gh release edit "$tag" -R "$GITHUB_REPOSITORY" \
-              --notes "${body}
-          last-used $(date -u +%FT%TZ)" >/dev/null 2>&1 || true
+            {
+              if [ -n "$body" ]; then
+                printf '%s\n' "$body" | grep -v '^last-used ' || true
+              fi
+              printf 'last-used %s\n' "$(date -u +%FT%TZ)"
+            } > "$notes_file"
+            gh release edit "$tag" -R "$GITHUB_REPOSITORY" --notes-file "$notes_file" >/dev/null 2>&1 || true
+            rm -f "$notes_file"
           }
 
           # 上传 <pref>.tar.zst-NNN 全部分卷并删掉多余旧分卷，不先删 Release
@@ -146,7 +151,7 @@ jobs:
             done
             old="$(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json assets \
                     -q '.assets[].name' 2>/dev/null | grep "^${pref}.tar.zst-" | tr '\n' ' ' || true)"
-            new="$(ls ${pref}.tar.zst-* | tr '\n' ' ')"
+            new="$(ls ${pref}.tar.zst-* 2>/dev/null | tr '\n' ' ' || true)"
             for a in $old; do
               case " $new " in
                 " $a ") ;;
@@ -343,10 +348,10 @@ jobs:
               | xargs -0 -r sha256sum 2>/dev/null \
               | sha256sum | cut -c1-12
           )"
-          # feed 的真实 commit：扫任意深度的 .git，嵌套仓库（如 rust）也能覆盖
+          # feed 的真实 commit：扫任意深度的 .git（目录或 worktree/submodule 文件均可）
           FEEDS_HASH="$(
             {
-              find feeds -maxdepth 4 -type d -name .git -prune -print 2>/dev/null \
+              find feeds -maxdepth 4 -name .git -print 2>/dev/null \
                 | while IFS= read -r g; do
                     d="$(dirname "$g")"
                     echo "$d $(git -C "$d" rev-parse HEAD 2>/dev/null || echo nogit)"
@@ -449,7 +454,6 @@ jobs:
           ls -d staging_dir/host* staging_dir/tool* 2>/dev/null | head -6 || true
           if [ -d build_dir/host ]; then echo "build_dir/host 已恢复"; else echo "WARNING: build_dir/host 未恢复"; fi
           echo "===== verify done ====="
-          # 压缩包已经解开，别继续占着盘
           rm -rf /tmp/tcache
 
       # 工具链没命中时不恢复 target 树：那样 Makefile 补丁没打上，make 会重编工具链，
@@ -518,7 +522,7 @@ jobs:
         run: |
           set -o pipefail
           date +"start %T"
-          df -h /workdir || true
+          df -h / /workdir || true
           export CCACHE_DIR=/workdir/openwrt/.ccache
           export CCACHE_LOGFILE="$CCACHE_LOG"
           export CCACHE_COMPILERCHECK=content
@@ -705,8 +709,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # 原来只有 !cancelled()：编译失败也会 cd 进去 → 再报一个错把真错误盖掉；
-      # 多 target 时 bin/targets/*/* 展开成多个参数同样会失败。
+      # 仅在编译成功且开启上传时整理输出目录，避免失败时误操作掩盖真实错误
       - name: Organize files
         id: organize
         if: env.UPLOAD_FIRMWARE == 'true' && steps.compile.outputs.status == 'success'
@@ -725,7 +728,7 @@ jobs:
 
       - name: Upload firmware directory
         uses: actions/upload-artifact@v4
-        if: steps.organize.outputs.status == 'success' && steps.compile.outputs.status == 'success'
+        if: steps.organize.outputs.status == 'success'
         with:
           name: OpenWrt_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
           path: ${{ env.FIRMWARE }}
