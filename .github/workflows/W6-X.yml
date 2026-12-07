@@ -79,8 +79,13 @@ jobs:
       cancel-in-progress: false
     timeout-minutes: 350
     steps:
+      # 资产（W6/）与触发方式解耦：branch 输入只选上游源码版本，不应该决定
+      # 你自己仓库 checkout 的是哪个 ref。否则从 tag / 老分支触发时，W6/ 可能根本不在。
+      # 默认取仓库默认分支；要换成别的分支就设仓库变量 ASSET_REF。
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ vars.ASSET_REF || github.event.repository.default_branch }}
 
       - name: 🚀 优化环境与清理空间
         run: |
@@ -215,8 +220,29 @@ jobs:
       - name: Load custom feeds
         run: |
           set -e
-          if [ ! -e "$FEEDS_CONF" ]; then
-            echo "::error::找不到自定义 feeds 文件 $FEEDS_CONF，拒绝用上游默认 feeds.conf 继续"
+          # 资产缺失时把上下文打全：checkout 的是哪个 ref、顶层有哪些目录、W6/ 里有什么。
+          # 这类报错九成是"这次 run 的 checkout ref 不含 W6/"，日志里直接就能看出来。
+          dump_ctx() {
+            echo "GITHUB_WORKSPACE=${GITHUB_WORKSPACE}"
+            echo "checkout ref: $(git -C "$GITHUB_WORKSPACE" rev-parse --short HEAD 2>/dev/null) $(git -C "$GITHUB_WORKSPACE" rev-parse --abbrev-ref HEAD 2>/dev/null) $(git -C "$GITHUB_WORKSPACE" describe --tags --always 2>/dev/null)"
+            echo "--- 工作区顶层 ---"
+            ls -1A "$GITHUB_WORKSPACE" | head -30 || true
+            if [ -d "$GITHUB_WORKSPACE/W6" ]; then
+              echo "--- W6/ 内容 ---"
+              ls -1A "$GITHUB_WORKSPACE/W6" | head -30 || true
+            else
+              echo "--- W6/ 目录不存在 ---"
+            fi
+          }
+          missing=false
+          for f in "$FEEDS_CONF" "$CONFIG_FILE" "$DIY_P1_SH" "$DIY_P2_SH"; do
+            if [ ! -e "$f" ]; then
+              echo "::error::缺少 $f，拒绝用上游默认配置继续"
+              missing=true
+            fi
+          done
+          if [ "$missing" = "true" ]; then
+            dump_ctx
             exit 1
           fi
           mv "$FEEDS_CONF" openwrt/feeds.conf.default
@@ -348,10 +374,10 @@ jobs:
               | xargs -0 -r sha256sum 2>/dev/null \
               | sha256sum | cut -c1-12
           )"
-          # feed 的真实 commit：扫任意深度的 .git（目录或 worktree/submodule 文件均可）
+          # feed 的真实 commit：扫任意深度的 .git，嵌套仓库（如 rust）也能覆盖
           FEEDS_HASH="$(
             {
-              find feeds -maxdepth 4 -name .git -print 2>/dev/null \
+              find feeds -maxdepth 4 -name .git -prune -print 2>/dev/null \
                 | while IFS= read -r g; do
                     d="$(dirname "$g")"
                     echo "$d $(git -C "$d" rev-parse HEAD 2>/dev/null || echo nogit)"
@@ -454,6 +480,7 @@ jobs:
           ls -d staging_dir/host* staging_dir/tool* 2>/dev/null | head -6 || true
           if [ -d build_dir/host ]; then echo "build_dir/host 已恢复"; else echo "WARNING: build_dir/host 未恢复"; fi
           echo "===== verify done ====="
+          # 压缩包已经解开，别继续占着盘
           rm -rf /tmp/tcache
 
       # 工具链没命中时不恢复 target 树：那样 Makefile 补丁没打上，make 会重编工具链，
@@ -709,7 +736,8 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # 仅在编译成功且开启上传时整理输出目录，避免失败时误操作掩盖真实错误
+      # 原来只有 !cancelled()：编译失败也会 cd 进去 → 再报一个错把真错误盖掉；
+      # 多 target 时 bin/targets/*/* 展开成多个参数同样会失败。
       - name: Organize files
         id: organize
         if: env.UPLOAD_FIRMWARE == 'true' && steps.compile.outputs.status == 'success'
