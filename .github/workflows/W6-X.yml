@@ -404,13 +404,16 @@ jobs:
           set -o pipefail
           make defconfig
           mkdir -p dl
-          # [fix 15] 加 -type f，否则 1KB 以下的软链也会被删
-          find dl -type f -size -1024c -exec rm -f {} \; || true
+
+          # 清理小文件，但绝不能删除 Go 模块缓存源码
+          find dl -type f -size -1024c ! -path 'dl/go-mod-cache/*' -delete || true
+
           make download -j8 || {
-            find dl -type f -size -1024c -exec rm -f {} \;
+            find dl -type f -size -1024c ! -path 'dl/go-mod-cache/*' -delete || true
             make download -j1 V=s
           }
-          find dl -type f -size -1024c -exec rm -f {} \; || true
+
+          find dl -type f -size -1024c ! -path 'dl/go-mod-cache/*' -delete || true
 
       - name: Compile the firmware
         id: compile
