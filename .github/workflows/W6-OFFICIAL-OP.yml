@@ -618,7 +618,7 @@ jobs:
           echo "===== 清理完毕 ====="
 
       - name: Save target build (Release)
-        if: steps.compile.outputs.status == 'success' && env.CACHE_BUILD_DIR == 'true' && env.BUILD_EXISTS != 'true'
+        if: steps.compile.outputs.status == 'success' && env.CACHE_BUILD_DIR == 'true'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
