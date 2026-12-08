@@ -2,6 +2,9 @@ name: W6-IMM-OP
 
 on:
   repository_dispatch:
+    # 收敛 dispatch 类型，避免任意 action 都能触发一次最长 6h 的构建；
+    # w6-build-ssh 配合下方 SSH 调试步骤的 contains(github.event.action, 'ssh') 判断
+    types: [w6-build, w6-build-ssh]
   workflow_dispatch:
     inputs:
       branch:
@@ -57,7 +60,9 @@ env:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
+    # 低于 GitHub hosted runner 的 6h 硬上限：给 make -j1 V=s 兜底和缓存/产物上传留缓冲，
+    # 否则超时硬切时 Save cache / Upload firmware 全部不执行，这次构建白跑
+    timeout-minutes: 340
 
     steps:
       # 资产（W6/）与触发方式解耦：branch 输入只选上游源码版本，不应该决定你仓库 checkout 哪个 ref。
@@ -121,7 +126,10 @@ jobs:
           mkdir -p /workdir/openwrt/.ccache /workdir/openwrt/dl
 
       # 缓存 = 工具链 + ccache + dl，存在 GitHub Release 里。
-      # key：${CACHE_PREFIX}-$(git log -n1 tools toolchain 的短 hash)，即只有 tools/toolchain 变了才换 key。
+      # key：${CACHE_PREFIX}-${DEV_HASH}-${TOOLCHAIN_HASH}，其中
+      # DEV_HASH 只取 .config 里 CONFIG_TARGET*=y 行（目标/子目标/设备），第三方插件/普通包的
+      # 增删改不影响 key；只有上游 tools/toolchain 变了才换 TOOLCHAIN_HASH。
+      # 精确 miss 时按 DEV_PREFIX 前缀暖恢复最近一次缓存的 ccache/dl（等效 restore-keys）。
       - name: Restore build cache (release)
         id: restore
         env:
@@ -133,14 +141,24 @@ jobs:
 
           TOOLCHAIN_HASH="$(git log --pretty=tformat:"%h" -n1 tools toolchain)"
           [ -z "$TOOLCHAIN_HASH" ] && TOOLCHAIN_HASH="$(git rev-parse --short HEAD)"
-          CACHE_TAG="${CACHE_PREFIX}-${TOOLCHAIN_HASH}"
+          # 设备身份 hash：只取 CONFIG_TARGET*=y 行。工具链构建结果取决于目标架构，
+          # 必须把"目标/子目标/设备"折进 key，防止换设备时命中错误架构的工具链；
+          # 但刻意不折入整个 .config —— 第三方插件/普通包的增删改不应导致缓存 miss。
+          # restore 发生在 Load custom configuration 之前，直接从 checkout 里的配置文件取
+          DEV_HASH="$(grep -E '^CONFIG_TARGET[^=]*=y' "$GITHUB_WORKSPACE/${CONFIG_FILE}" 2>/dev/null | sort | md5sum | cut -c1-8)"
+          [ -n "$DEV_HASH" ] || DEV_HASH="$(md5sum "$GITHUB_WORKSPACE/${CONFIG_FILE}" 2>/dev/null | cut -c1-8)"
+          [ -n "$DEV_HASH" ] || DEV_HASH="nodev"
+
+          DEV_PREFIX="${CACHE_PREFIX}-${DEV_HASH}"
+          CACHE_TAG="${DEV_PREFIX}-${TOOLCHAIN_HASH}"
           echo "CACHE_TAG=${CACHE_TAG}" >> "$GITHUB_ENV"
           echo "Cache key (release tag): ${CACHE_TAG}"
+          echo "Device prefix: ${DEV_PREFIX}"
 
           if [ "$CLEAN_CACHE" = "true" ]; then
-            echo "clean_cache=true: delete all ${CACHE_PREFIX}* releases, skip restore/save"
+            echo "clean_cache=true: delete all ${DEV_PREFIX}* releases, skip restore/save"
             gh release list -R "$GITHUB_REPOSITORY" --json tagName --jq '.[].tagName' 2>/dev/null \
-              | grep -F "${CACHE_PREFIX}" \
+              | grep -F "${DEV_PREFIX}" \
               | while IFS= read -r tag; do
                   echo "deleting cache release: $tag"
                   gh release delete "$tag" -R "$GITHUB_REPOSITORY" -y --cleanup-tag || true
@@ -149,61 +167,96 @@ jobs:
           fi
 
           mkdir -p /tmp/cache
+          RESTORE_TAG="$CACHE_TAG"
+          TC_FULL=1
 
           if ! gh release view "$CACHE_TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            echo "Cache miss: release ${CACHE_TAG} not found, will build from scratch"
-            exit 0
+            # 精确 key miss：按设备前缀暖恢复最近一次缓存（等效 restore-keys 前缀匹配）。
+            # 只恢复 ccache/dl，工具链重编 —— ccache 会把重编成本压到最低
+            RESTORE_TAG="$(gh release list -R "$GITHUB_REPOSITORY" --json tagName --limit 200 -q '.[].tagName' 2>/dev/null \
+              | grep -F "${DEV_PREFIX}-" | head -1 || true)"
+            if [ -z "$RESTORE_TAG" ]; then
+              echo "Cache miss: no cache for this device yet, will build from scratch"
+              exit 0
+            fi
+            TC_FULL=0
+            echo "Exact key miss, warm restore ccache/dl from ${RESTORE_TAG} (toolchain will rebuild)"
           fi
 
-          if ! gh release download "$CACHE_TAG" -R "$GITHUB_REPOSITORY" \
-               -D /tmp/cache \
-               -p 'toolchain.tar.zst-*' -p 'ccache_topdir.tar.zst-*' -p 'dl.tar.zst-*'; then
+          DOWNLOAD_PATTERNS=(-p 'ccache_topdir.tar.zst-*' -p 'dl.tar.zst-*')
+          if [ "$TC_FULL" = "1" ]; then
+            DOWNLOAD_PATTERNS=(-p 'toolchain.tar.zst-*' "${DOWNLOAD_PATTERNS[@]}")
+          fi
+
+          if ! gh release download "$RESTORE_TAG" -R "$GITHUB_REPOSITORY" \
+               -D /tmp/cache "${DOWNLOAD_PATTERNS[@]}"; then
             echo "Cache miss: download failed, will build from scratch"
             rm -rf /tmp/cache
             exit 0
           fi
 
-          if ! ls /tmp/cache/toolchain.tar.zst-* >/dev/null 2>&1; then
-            echo "Toolchain asset missing, treating as cache miss"
-            rm -rf /tmp/cache
-            exit 0
+          if [ "$TC_FULL" = "1" ]; then
+            if ! ls /tmp/cache/toolchain.tar.zst-* >/dev/null 2>&1; then
+              echo "Toolchain asset missing, treating as cache miss"
+              rm -rf /tmp/cache
+              exit 0
+            fi
+
+            # 打包时用 -C staging_dir（归档顶层是裸的 host*/tool*），所以必须解到 staging_dir
+            mkdir -p /workdir/openwrt/staging_dir
+            cat /tmp/cache/toolchain.tar.zst-* | tar -I zstd -xf - -C /workdir/openwrt/staging_dir
+            echo "Toolchain cache restored"
           fi
 
-          # 打包时用 -C staging_dir（归档顶层是裸的 host*/tool*），所以必须解到 staging_dir
-          mkdir -p /workdir/openwrt/staging_dir
-          cat /tmp/cache/toolchain.tar.zst-* | tar -I zstd -xf - -C /workdir/openwrt/staging_dir
-          echo "Toolchain cache restored"
-
+          # 解包失败（corrupt 归档）不能静默带病继续：ccache 丢弃即可，dl 同理
           if ls /tmp/cache/ccache_topdir.tar.zst-* >/dev/null 2>&1; then
-            cat /tmp/cache/ccache_topdir.tar.zst-* | tar -I zstd -xf - -C /workdir/openwrt
-            echo "ccache (openwrt/.ccache) restored"
+            if cat /tmp/cache/ccache_topdir.tar.zst-* | tar -I zstd -xf - -C /workdir/openwrt; then
+              echo "ccache (openwrt/.ccache) restored"
+            else
+              echo "WARNING: ccache archive corrupt, dropping it"
+              rm -rf /workdir/openwrt/.ccache
+            fi
           fi
 
           if ls /tmp/cache/dl.tar.zst-* >/dev/null 2>&1; then
-            cat /tmp/cache/dl.tar.zst-* | tar -I zstd -xf - -C /workdir/openwrt
-            echo "dl (openwrt/dl) restored"
+            if cat /tmp/cache/dl.tar.zst-* | tar -I zstd -xf - -C /workdir/openwrt; then
+              echo "dl (openwrt/dl) restored"
+            else
+              echo "WARNING: dl archive corrupt, dropping it (will re-download)"
+              rm -rf /workdir/openwrt/dl
+              mkdir -p /workdir/openwrt/dl
+            fi
           fi
 
-          if ! ls -d /workdir/openwrt/staging_dir/tool* >/dev/null 2>&1; then
-            echo "staging_dir/tool* NOT restored, treating as cache miss, will build toolchain from scratch"
-            rm -rf /workdir/openwrt/staging_dir /tmp/cache
-            rm -rf /workdir/openwrt/host* /workdir/openwrt/tool*
-            exit 0
-          fi
+          if [ "$TC_FULL" = "1" ]; then
+            if ! ls -d /workdir/openwrt/staging_dir/tool* >/dev/null 2>&1; then
+              echo "staging_dir/tool* NOT restored, treating as cache miss, will build toolchain from scratch"
+              rm -rf /workdir/openwrt/staging_dir /tmp/cache
+              rm -rf /workdir/openwrt/host* /workdir/openwrt/tool*
+              exit 0
+            fi
 
-          # 命中后 sed 跳过工具链编译
-          sed -i 's/ $(tool.*\/stamp-compile)//;' Makefile
-          sed -i 's/ $(tool.*\/stamp-install)//;' Makefile
-          echo "Toolchain building skipped"
+            # 命中后 sed 跳过工具链编译
+            # 故意单引号：$(tool...) 是 Make 语法，不能被 shell 展开
+            # shellcheck disable=SC2016
+            sed -i 's/ $(tool.*\/stamp-compile)//;' Makefile
+            # 同上：故意单引号
+            # shellcheck disable=SC2016
+            sed -i 's/ $(tool.*\/stamp-install)//;' Makefile
+            echo "Toolchain building skipped"
 
-          if grep -E '^(prepare|world|\$\(BUILD_DIR\)/\.prepared):.*\$\(tool[^)]*/stamp-' Makefile; then
-            echo "WARNING: toolchain stamp dependency still present, toolchain will rebuild"
+            if grep -E '^(prepare|world|\$\(BUILD_DIR\)/\.prepared):.*\$\(tool[^)]*/stamp-' Makefile; then
+              echo "WARNING: toolchain stamp dependency still present, toolchain will rebuild"
+            else
+              echo "ok: toolchain stamps fully stripped, toolchain will be skipped"
+            fi
+
+            echo "hit=1" >> "$GITHUB_OUTPUT"
           else
-            echo "ok: toolchain stamps fully stripped, toolchain will be skipped"
+            echo "warm restore only: toolchain rebuilds, ccache/dl absorb the cost"
           fi
 
           rm -rf /tmp/cache
-          echo "hit=1" >> "$GITHUB_OUTPUT"
 
       # 资产缺失时把上下文打全：checkout 的是哪个 ref、顶层有什么、W6/ 里有什么。
       # 这类报错九成是"这次 run 的 checkout ref 不含 W6/"。
@@ -268,8 +321,9 @@ jobs:
           cd openwrt
           "$GITHUB_WORKSPACE/$DIY_P2_SH"
 
+      # 钉在 v1.0.0 tag 对应的 commit，避免第三方 action 被投毒时自动生效
       - name: SSH connection to Actions
-        uses: P3TERX/ssh2actions@v1.0.0   # TODO 建议钉 40 位 SHA
+        uses: P3TERX/ssh2actions@71006b93bff498b020448ac10964f8a5d0f9f32c # v1.0.0
         # 设仓库变量 SSH_ACTOR=<你的登录名> 可把 debug shell 收敛到指定账号；留空则沿用宽松行为
         if: |
           (github.event.inputs.ssh == 'true' || contains(github.event.action, 'ssh')) &&
@@ -293,7 +347,7 @@ jobs:
           EOF
 
           make defconfig
-          make download -j"$(nproc)"
+          make download -j"$(nproc)" || make download -j1 V=s   # 高并发对部分下载镜像会间歇失败，低并发重试一次
 
           # 清掉 <1KB 的坏文件（错误页之类），排除 dl/go-mod-cache（里面的锁/元数据本就很小）
           # 注意不能写成 -delete：-delete 隐含 -depth，会让 -prune 失效（find 会直接报错退出）
@@ -364,6 +418,8 @@ jobs:
           if [ "${{ steps.restore.outputs.hit }}" != "1" ]; then
             ( cd staging_dir && ls -d host* tool* ) > /tmp/tc_list 2>/dev/null || true
             if [ -s /tmp/tc_list ]; then
+              # 故意分词：tc_list 每行一个目录名，需要展开成多个参数
+              # shellcheck disable=SC2046
               tar -I 'zstd -T0 -3' -cf /tmp/cacheout/toolchain.tar.zst -C staging_dir $(cat /tmp/tc_list)
               echo "toolchain archive: $(du -h /tmp/cacheout/toolchain.tar.zst | cut -f1)"
             else
@@ -388,7 +444,13 @@ jobs:
               UPLOAD_ARGS=("${CCACHE_VOLS[@]}" "${DL_VOLS[@]}")
               n=1
               until gh release upload "$CACHE_TAG" -R "$GITHUB_REPOSITORY" --clobber "${UPLOAD_ARGS[@]}"; do
-                [ $n -ge 3 ] && { echo "upload failed after 3 attempts"; exit 1; }
+                if [ $n -ge 3 ]; then
+                  echo "upload failed after 3 attempts"
+                  # 此时 Release 可能处于新旧卷混合状态（部分 --clobber 已成功覆盖），
+                  # 删除整个缓存 Release，让下次构建当 miss 重建，避免下次 restore 解出 corrupt 归档
+                  gh release delete "$CACHE_TAG" -R "$GITHUB_REPOSITORY" -y --cleanup-tag || true
+                  exit 1
+                fi
                 echo "attempt $n failed, retrying..."
                 n=$((n+1)); sleep 10
               done
@@ -417,6 +479,7 @@ jobs:
               NOTES="build cache: prefix=${CACHE_PREFIX} tag=${CACHE_TAG} date=$(date -u +%FT%TZ)"
               gh release create "$CACHE_TAG" -R "$GITHUB_REPOSITORY" \
                 --title "OpenWrt build cache (Predator W6 immortalwrt)" --notes "$NOTES" \
+                --prerelease \
                 "${ASSETS[@]}" \
                 || echo "WARNING: cache release create failed (non-fatal)"
             fi
@@ -473,15 +536,18 @@ jobs:
         if: failure()
         with:
           name: openwrt-build-logs
+          # logs/ 只在部分失败模式下生成，缺失时不能让 .config 也传不上去
+          if-no-files-found: ignore
           path: |
             /workdir/openwrt/logs/
             /workdir/openwrt/.config
 
-      # TODO 建议钉 40 位 SHA：gh api repos/GitRML/delete-workflow-runs/commits/main -q .sha
+      # 钉在 main 分支 HEAD commit，避免第三方 action 被投毒时自动生效；
+      # 上游改版需手动更新此 SHA
       - name: Delete workflow runs
         if: always()
         continue-on-error: true
-        uses: GitRML/delete-workflow-runs@main
+        uses: GitRML/delete-workflow-runs@6c7cf4852e73c46502ee79494d99f5b504cacc6d # main 分支 HEAD
         with:
           retain_days: 1
           keep_minimum_runs: 3
