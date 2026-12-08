@@ -40,8 +40,7 @@ env:
   # repository_dispatch 拿不到 inputs，第二路走 client_payload
   REPO_BRANCH: ${{ github.event.inputs.branch || github.event.client_payload.branch || 'v25.12.2' }}
 
-  # ===== 需要按你的仓库实际情况确认的四行 =====
-  FEEDS_CONF: W6/feeds.conf.default
+  # ===== 需要按你的仓库实际情况确认的三行 =====
   CONFIG_FILE: W6/w6x.config
   DIY_P1_SH: W6/diy-part1.sh
   DIY_P2_SH: W6/diy-part5.sh
@@ -258,9 +257,8 @@ jobs:
 
           rm -rf /tmp/cache
 
-      # 资产缺失时把上下文打全：checkout 的是哪个 ref、顶层有什么、W6/ 里有什么。
-      # 这类报错九成是"这次 run 的 checkout ref 不含 W6/"。
-      - name: Load custom feeds
+      # 检查自定义配置与 DIY 脚本；feeds.conf.default 保留上游当前分支的版本。
+      - name: Prepare source and run DIY part 1
         run: |
           set -e
           dump_ctx() {
@@ -268,15 +266,15 @@ jobs:
             echo "checkout ref: $(git -C "$GITHUB_WORKSPACE" rev-parse --short HEAD 2>/dev/null) $(git -C "$GITHUB_WORKSPACE" rev-parse --abbrev-ref HEAD 2>/dev/null)"
             echo "--- 工作区顶层 ---"
             ls -1A "$GITHUB_WORKSPACE" | head -30 || true
-            if [ -d "$GITHUB_WORKSPACE/$(dirname "$FEEDS_CONF")" ]; then
-              echo "--- $(dirname "$FEEDS_CONF")/ 内容 ---"
-              ls -1A "$GITHUB_WORKSPACE/$(dirname "$FEEDS_CONF")" | head -30 || true
+            if [ -d "$GITHUB_WORKSPACE/W6" ]; then
+              echo "--- W6/ 内容 ---"
+              ls -1A "$GITHUB_WORKSPACE/W6" | head -30 || true
             fi
           }
           missing=false
-          for f in "$FEEDS_CONF" "$CONFIG_FILE" "$DIY_P1_SH" "$DIY_P2_SH"; do
+          for f in "$CONFIG_FILE" "$DIY_P1_SH" "$DIY_P2_SH"; do
             if [ ! -e "$f" ]; then
-              echo "::error::缺少 $f，拒绝用上游默认配置继续"
+              echo "::error::缺少 $f，无法继续构建"
               missing=true
             fi
           done
@@ -285,7 +283,6 @@ jobs:
             exit 1
           fi
 
-          mv "$FEEDS_CONF" openwrt/feeds.conf.default
           chmod +x "$DIY_P1_SH"
           cd openwrt
           "$GITHUB_WORKSPACE/$DIY_P1_SH"
