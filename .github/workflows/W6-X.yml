@@ -190,7 +190,7 @@ jobs:
           fi
 
           DEV_PREFIX="${CACHE_PREFIX}-${DEV_HASH}"
-          CACHE_TAG="${DEV_PREFIX}-${TOOLCHAIN_CONFIG_HASH}-${TOOLCHAIN_HASH}"
+          CACHE_TAG="${DEV_PREFIX}-${TOOLCHAIN_HASH}"
           echo "CACHE_TAG=${CACHE_TAG}" >> "$GITHUB_ENV"
           echo "Cache key (release tag): ${CACHE_TAG}"
           echo "Device prefix: ${DEV_PREFIX}"
