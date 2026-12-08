@@ -43,7 +43,6 @@ env:
   SKIP_SAVING: '${{ github.event.inputs.skip_saving || github.event.client_payload.skip_saving || ''false'' }}'
   CACHE_EPOCH: '${{ github.event.inputs.cache_epoch || github.event.client_payload.cache_epoch || ''1'' }}'
   CACHE_BUILD_DIR: '${{ github.event.inputs.cache_build_dir || github.event.client_payload.cache_build_dir || ''true'' }}'
-  FEEDS_CONF: W6/feeds.conf.default
   CONFIG_FILE: W6/of25126.config
   DIY_P1_SH: W6/diy-part1.sh
   DIY_P2_SH: W6/diy-part3.sh
@@ -202,16 +201,23 @@ jobs:
           echo "cloned: $(git -C openwrt rev-parse --short HEAD) (${REPO_BRANCH})"
           ln -sf /workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
 
-      - name: Load custom feeds
+      - name: Load upstream feeds
         run: |
-          set -e
-          if [ ! -e "$FEEDS_CONF" ]; then
-            echo "::error::找不到自定义 feeds 文件 $FEEDS_CONF，拒绝用上游默认 feeds.conf 继续"
+          set -euo pipefail
+
+          cd /workdir/openwrt
+
+          # 保留当前 branch clone 下来的原生 feeds.conf.default
+          if [ ! -s feeds.conf.default ]; then
+            echo "::error::当前 OpenWrt branch 缺少 feeds.conf.default"
             exit 1
           fi
-          mv "$FEEDS_CONF" /workdir/openwrt/feeds.conf.default
-          chmod +x "$DIY_P1_SH"
-          cd /workdir/openwrt
+
+          echo "===== 使用 OpenWrt branch 原生 feeds ====="
+          cat feeds.conf.default
+
+          # 执行 DIY 第一阶段脚本
+          chmod +x "$GITHUB_WORKSPACE/$DIY_P1_SH"
           "$GITHUB_WORKSPACE/$DIY_P1_SH"
 
       - name: Update feeds
