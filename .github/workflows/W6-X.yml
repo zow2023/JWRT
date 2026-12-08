@@ -144,12 +144,53 @@ jobs:
           # 必须把"目标/子目标/设备"折进 key，防止换设备时命中错误架构的工具链；
           # 但刻意不折入整个 .config —— 第三方插件/普通包的增删改不应导致缓存 miss。
           # restore 发生在 Load custom configuration 之前，直接从 checkout 里的配置文件取
-          DEV_HASH="$(grep -E '^CONFIG_TARGET[^=]*=y' "$GITHUB_WORKSPACE/${CONFIG_FILE}" 2>/dev/null | sort | md5sum | cut -c1-8)"
-          [ -n "$DEV_HASH" ] || DEV_HASH="$(md5sum "$GITHUB_WORKSPACE/${CONFIG_FILE}" 2>/dev/null | cut -c1-8)"
-          [ -n "$DEV_HASH" ] || DEV_HASH="nodev"
+          CONFIG_PATH="$GITHUB_WORKSPACE/${CONFIG_FILE}"
+
+          if [ -f "$CONFIG_PATH" ]; then
+            DEV_CONFIG_LINES="$(
+              grep -E '^CONFIG_TARGET[^=]*=y$' "$CONFIG_PATH" |
+                sort || true
+            )"
+          
+            if [ -n "$DEV_CONFIG_LINES" ]; then
+              DEV_HASH="$(
+                printf '%s\n' "$DEV_CONFIG_LINES" |
+                  md5sum | cut -c1-8
+              )"
+            else
+              # 没有匹配到 CONFIG_TARGET 时，才回退到整个配置文件
+              DEV_HASH="$(md5sum "$CONFIG_PATH" | cut -c1-8)"
+            fi
+          else
+            DEV_HASH="nodev"
+          fi
+
+          # 只提取可能影响工具链产物的配置
+          TOOLCHAIN_CONFIG_LINES="$(
+              grep -E '^CONFIG_(TARGET_.*|ARCH|ARCH_PACKAGES|CPU_TYPE|CPU_SUBTYPE|TARGET_OPTIMIZATION|SOFT_FLOAT|USE_MUSL|USE_GLIBC|USE_UCLIBC|GCC_VERSION|BINUTILS_VERSION|TOOLCHAINOPTS|GCC_USE_VERSION_.*|BINUTILS_USE_VERSION_.*)=' \
+                  "$CONFIG_PATH" 2>/dev/null |
+              sort || true
+          )"
+          
+          if [ -n "$TOOLCHAIN_CONFIG_LINES" ]; then
+              TOOLCHAIN_CONFIG_HASH="$(
+                  printf '%s\n' "$TOOLCHAIN_CONFIG_LINES" |
+                  sha256sum | cut -c1-12
+              )"
+          else
+              # 没有提取到相关配置时，使用完整配置文件哈希，
+              # 避免配置内容未知时误认为工具链配置相同
+              if [ -f "$CONFIG_PATH" ]; then
+                  TOOLCHAIN_CONFIG_HASH="$(
+                      sha256sum "$CONFIG_PATH" | cut -c1-12
+                  )"
+              else
+                  TOOLCHAIN_CONFIG_HASH="nodev"
+              fi
+          fi
 
           DEV_PREFIX="${CACHE_PREFIX}-${DEV_HASH}"
-          CACHE_TAG="${DEV_PREFIX}-${TOOLCHAIN_HASH}"
+          CACHE_TAG="${DEV_PREFIX}-${TOOLCHAIN_CONFIG_HASH}-${TOOLCHAIN_HASH}"
           echo "CACHE_TAG=${CACHE_TAG}" >> "$GITHUB_ENV"
           echo "Cache key (release tag): ${CACHE_TAG}"
           echo "Device prefix: ${DEV_PREFIX}"
