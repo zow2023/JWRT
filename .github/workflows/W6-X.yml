@@ -1,4 +1,4 @@
-name: W6-IMM-OP
+name: W6-X-OP
 
 on:
   repository_dispatch:
@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       branch:
-        description: "immortalwrt Branch / Tag（如 v25.12.2）"
+        description: "Xwrt Branch / Tag（如 v25.12.2）"
         required: true
-        default: "v25.12.2"
+        default: "master"
         type: string
       ssh:
         description: "Actions SSH debug"
@@ -28,7 +28,7 @@ on:
 
 # 避免相同分支同时运行时互相覆盖缓存 Release
 concurrency:
-  group: w6-predator-${{ github.event.inputs.branch || github.event.client_payload.branch || 'v25.12.2' }}
+  group: w6-predator-${{ github.event.inputs.branch || github.event.client_payload.branch || 'master' }}
   cancel-in-progress: false
 
 permissions:
@@ -38,7 +38,7 @@ permissions:
 env:
   REPO_URL: https://github.com/immortalwrt/immortalwrt
   # repository_dispatch 拿不到 inputs，第二路走 client_payload
-  REPO_BRANCH: ${{ github.event.inputs.branch || github.event.client_payload.branch || 'v25.12.2' }}
+  REPO_BRANCH: ${{ github.event.inputs.branch || github.event.client_payload.branch || 'master' }}
 
   # ===== 需要按你的仓库实际情况确认的三行 =====
   CONFIG_FILE: W6/w6x.config
