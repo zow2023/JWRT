@@ -516,7 +516,7 @@ jobs:
             if [ ${#ASSETS[@]} -gt 0 ]; then
               NOTES="build cache: prefix=${CACHE_PREFIX} tag=${CACHE_TAG} date=$(date -u +%FT%TZ)"
               gh release create "$CACHE_TAG" -R "$GITHUB_REPOSITORY" \
-                --title "OpenWrt build cache (Predator W6 immortalwrt)" --notes "$NOTES" \
+                --title "OpenWrt build cache (W6 xwrt)" --notes "$NOTES" \
                 --prerelease \
                 "${ASSETS[@]}" \
                 || echo "WARNING: cache release create failed (non-fatal)"
