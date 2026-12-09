@@ -36,7 +36,7 @@ permissions:
   actions: write        # Delete workflow runs 需要
 
 env:
-  REPO_URL: https://github.com/immortalwrt/immortalwrt
+  REPO_URL: https://github.com/x-wrt/x-wrt
   # repository_dispatch 拿不到 inputs，第二路走 client_payload
   REPO_BRANCH: ${{ github.event.inputs.branch || github.event.client_payload.branch || 'master' }}
 
