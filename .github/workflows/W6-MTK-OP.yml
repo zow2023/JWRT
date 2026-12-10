@@ -32,7 +32,8 @@ env:
   FEEDS_CONF: W6/feeds.conf.default
   CONFIG_FILE: W6/mtkw6.config
   DIY_P1_SH: W6/diy-part1.sh
-  DIY_P2_SH: W6/diy-part4.sh     
+  # [FIX-6] 仓库实际文件为 diy-part4.sh,保持原名;仅命名不对称,非错误
+  DIY_P2_SH: W6/diy-part4.sh
   UPLOAD_BIN_DIR: false
   UPLOAD_FIRMWARE: true
   UPLOAD_COWTRANSFER: false
@@ -228,13 +229,11 @@ jobs:
             '^CONFIG_(TARGET_ARCH_PACKAGES|ARCH=|CPU_TYPE=|TARGET_OPTIMIZATION=|EXTRA_OPTIMIZATION=|USE_MUSL|USE_GLIBC|USE_UCLIBC|LIBC|GCC|BINUTILS|TARGET_SUFFIX)' \
             .config | LC_ALL=C sort > "$HASH_TMP/toolchain.config" || true
 
-          # [FIX-11] 移除 ImageOS / ImageVersion 镜像指纹:
-          # GitHub 每周滚动更新 runner 镜像,一旦纳入 hash 会导致每周全量重建工具链。
-          # 仅保留:runner 架构(物理兼容性)+ 宿主 gcc/ld/make/libc6 版本
-          # (交叉编译器与宿主工具的真实兼容性依赖)。
-          # 残余风险(宿主发行版大版本升级导致的 glibc ABI 不兼容)
-          # 由 restore 阶段的交叉编译器可执行性验证兜底;
-          # 极端情况下用 clean_cache=true 或升版 CACHE_PREFIX 强制重建。
+          # [FIX-11] host.env 不含 ImageOS/ImageVersion:
+          # GitHub 每周滚动更新 runner 镜像,纳入会导致每周全量重建工具链。
+          # 仅保留 runner 架构 + 宿主 gcc/ld/make/libc6 版本;
+          # glibc ABI 残余风险由 restore 阶段交叉编译器可执行性验证兜底;
+          # 强制重建用 clean_cache=true 或升版 CACHE_PREFIX。
           {
             echo "runner_os=${RUNNER_OS:-unknown}"
             echo "runner_arch=${RUNNER_ARCH:-unknown}"
@@ -261,7 +260,7 @@ jobs:
             gh release delete "$CACHE_TAG" \
               -R "$GITHUB_REPOSITORY" \
               -y --cleanup-tag || true
-            # [FIX-1] 不再跳过 save;本次全量构建后会回写新缓存
+            # [FIX-1] 不跳过 save;本次全量构建后回写新缓存
             echo "hit=0" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -524,6 +523,12 @@ jobs:
           shopt -s nullglob
           cd /workdir/openwrt
 
+          # [FIX-12] 在离开 git 仓库前固化 commit 号:
+          # 后续 cd /tmp/cacheout 之后 NOTES 里的 git rev-parse 曾因
+          # "not a git repository" 以 exit 128 终止,导致缓存 Release
+          # 从未创建、工具链成果丢失。此处先固化,NOTES 改用变量。
+          SOURCE_COMMIT="$(git rev-parse HEAD)"
+
           CACHE_TAG="${CACHE_TAG:-${CACHE_PREFIX}-custom}"
 
           if [ "$SKIP_SAVING" = "true" ]; then
@@ -648,11 +653,13 @@ jobs:
               -R "$GITHUB_REPOSITORY" \
               -y --cleanup-tag || true
 
+            # [FIX-12] Source 引用开头固化的 SOURCE_COMMIT,
+            # 此处 cwd 已是 /tmp/cacheout,不能再调用 git rev-parse
             NOTES="Build cache
-          Prefix: ${CACHE_PREFIX}
-          Tag: ${CACHE_TAG}
-          Date: $(date -u +%FT%TZ)
-          Source: $(git rev-parse HEAD)"
+              Prefix: ${CACHE_PREFIX}
+              Tag: ${CACHE_TAG}
+              Date: $(date -u +%FT%TZ)
+              Source: ${SOURCE_COMMIT:-unknown}"
 
             ALL_PARTS=(
               "${TOOLCHAIN_PARTS[@]}"
