@@ -47,6 +47,10 @@ env:
 
   UPLOAD_FIRMWARE: "true"
 
+  # 精确输入指纹命中时复用 build_dir 与目标 staging；不做宽松前缀恢复，避免旧产物污染。
+  # 若缓存体积/上传时间过大，可设为 false，仅保留工具链、ccache、dl 缓存。
+  ENABLE_PACKAGE_CACHE: "true"
+
   # 与 OpenWrt 的 CONFIG_CCACHE_DIR 保持一致
   CCACHE_DIR: /workdir/openwrt/.ccache
 
@@ -55,6 +59,8 @@ env:
   # 缓存 Release：按分支隔离，切分支时新旧缓存共存，超过保留期自动清理
   CACHE_PREFIX: w6-${{ github.event.inputs.branch || github.event.client_payload.branch || 'v25.12.2' }}-cache-openwrt
   CACHE_RETENTION_DAYS: '30'
+  CLEAN_BUILD_CACHE: ${{ github.event.inputs.clean_cache || github.event.client_payload.clean_cache || 'false' }}
+  SKIP_CACHE_SAVING: ${{ github.event.inputs.skip_saving || github.event.client_payload.skip_saving || 'false' }}
 
 jobs:
   build:
@@ -113,8 +119,7 @@ jobs:
           sudo chown "$USER":"$(id -gn)" /workdir
           df -hT / /workdir
 
-      # 全量克隆是必需的：缓存键依赖 git log 对 tools/toolchain 的路径过滤，
-      # 浅克隆下路径过滤会退化为 HEAD 短 hash，导致缓存每次失效。
+      # 不使用 fetch-depth: 0 的浅克隆限制；保留完整源码树，供工具链源码指纹与构建使用。
       - name: Clone source code
         working-directory: /workdir
         run: |
@@ -124,14 +129,137 @@ jobs:
           ln -sfn /workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
           mkdir -p /workdir/openwrt/.ccache /workdir/openwrt/dl
 
+      # 检查自定义配置与 DIY 脚本；feeds.conf.default 保留上游当前分支的版本。
+      - name: Prepare source and run DIY part 1
+        run: |
+          set -e
+          dump_ctx() {
+            echo "GITHUB_WORKSPACE=${GITHUB_WORKSPACE}"
+            echo "checkout ref: $(git -C "$GITHUB_WORKSPACE" rev-parse --short HEAD 2>/dev/null) $(git -C "$GITHUB_WORKSPACE" rev-parse --abbrev-ref HEAD 2>/dev/null)"
+            echo "--- 工作区顶层 ---"
+            ls -1A "$GITHUB_WORKSPACE" | head -30 || true
+            if [ -d "$GITHUB_WORKSPACE/W6" ]; then
+              echo "--- W6/ 内容 ---"
+              ls -1A "$GITHUB_WORKSPACE/W6" | head -30 || true
+            fi
+          }
+          missing=false
+          for f in "$CONFIG_FILE" "$DIY_P1_SH" "$DIY_P2_SH"; do
+            if [ ! -e "$f" ]; then
+              echo "::error::缺少 $f，无法继续构建"
+              missing=true
+            fi
+          done
+          if [ "$missing" = "true" ]; then
+            dump_ctx
+            exit 1
+          fi
+
+          chmod +x "$DIY_P1_SH"
+          cd openwrt
+          "$GITHUB_WORKSPACE/$DIY_P1_SH"
+
+      # Feeds 仓库缓存：只缓存 git checkout，不跳过 feeds update；每次仍执行更新以获取上游最新提交。
+      - name: Compute feeds cache key
+        id: feedkey
+        if: env.CLEAN_BUILD_CACHE != 'true'
+        working-directory: /workdir/openwrt
+        run: |
+          set -euo pipefail
+          FEED_CONFIG_HASH="$(sha256sum feeds.conf.default "$GITHUB_WORKSPACE/$DIY_P1_SH" | sha256sum | cut -c1-16)"
+          CACHE_WEEK="$(date -u +%G%V)"
+          echo "key=openwrt-feeds-${FEED_CONFIG_HASH}-${CACHE_WEEK}" >> "$GITHUB_OUTPUT"
+          echo "restore_prefix=openwrt-feeds-${FEED_CONFIG_HASH}-" >> "$GITHUB_OUTPUT"
+
+      - name: Restore feeds repositories
+        id: feeds_cache
+        if: env.CLEAN_BUILD_CACHE != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: /workdir/openwrt/feeds
+          key: ${{ steps.feedkey.outputs.key }}
+          restore-keys: |
+            ${{ steps.feedkey.outputs.restore_prefix }}
+
+      - name: Update & Install feeds
+        working-directory: /workdir/openwrt
+        run: |
+          set -e
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      # 关掉 rust feed 里的 llvm.download-ci-llvm，避免 CI 上去拉官方 LLVM
+      - name: Fix Rust build
+        working-directory: /workdir/openwrt
+        run: |
+          set -e
+          RUST_MAKEFILE="feeds/packages/lang/rust/Makefile"
+          if [ -f "$RUST_MAKEFILE" ]; then
+            echo "Disabling Rust remote CI LLVM download."
+            sed -i \
+              's/--set=llvm.download-ci-llvm=true/--set=llvm.download-ci-llvm=false/' \
+              "$RUST_MAKEFILE" || true
+          else
+            echo "::notice::没有 $RUST_MAKEFILE，跳过"
+          fi
+
+      - name: Save feeds repositories
+        if: env.CLEAN_BUILD_CACHE != 'true' && env.SKIP_CACHE_SAVING != 'true' && steps.feeds_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: /workdir/openwrt/feeds
+          key: ${{ steps.feedkey.outputs.key }}
+
+      - name: Load custom configuration
+        run: |
+          set -e
+          if [ -e files ]; then mv files openwrt/files; fi
+          mv "$CONFIG_FILE" openwrt/.config
+          chmod +x "$DIY_P2_SH"
+          cd openwrt
+          "$GITHUB_WORKSPACE/$DIY_P2_SH"
+
+      # 钉在 v1.0.0 tag 对应的 commit，避免第三方 action 被投毒时自动生效
+      - name: SSH connection to Actions
+        uses: P3TERX/ssh2actions@71006b93bff498b020448ac10964f8a5d0f9f32c # v1.0.0
+        # 设仓库变量 SSH_ACTOR=<你的登录名> 可把 debug shell 收敛到指定账号；留空则沿用宽松行为
+        if: |
+          (github.event.inputs.ssh == 'true' || contains(github.event.action, 'ssh')) &&
+          (vars.SSH_ACTOR == '' || github.actor == vars.SSH_ACTOR)
+        env:
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+
+      - name: Download packages
+        id: package
+        working-directory: /workdir/openwrt
+        run: |
+          set -e
+          make defconfig
+
+          # 确保 ccache 生效，且目录与缓存恢复/保存路径一致（$(TOPDIR)/.ccache）
+          sed -i -e '/^CONFIG_CCACHE=/d' -e '/^CONFIG_CCACHE_DIR=/d' .config
+          cat >> .config <<'EOF'
+          CONFIG_CCACHE=y
+          CONFIG_CCACHE_DIR="/workdir/openwrt/.ccache"
+          EOF
+
+          make defconfig
+          make download -j"$(nproc)" || make download -j1 V=s   # 高并发对部分下载镜像会间歇失败，低并发重试一次
+
+          # 清掉 <1KB 的坏文件（错误页之类），排除 dl/go-mod-cache（里面的锁/元数据本就很小）
+          # 注意不能写成 -delete：-delete 隐含 -depth，会让 -prune 失效（find 会直接报错退出）
+          find dl -path dl/go-mod-cache -prune -o -type f -size -1024c -print -exec rm -f {} + || true
+
       # 缓存 = 工具链 + ccache + dl，存在 GitHub Release 里。
       # key：${CACHE_PREFIX}-${DEV_HASH}-${TOOLCHAIN_CONFIG_HASH}-${TOOLCHAIN_HASH}，其中
       # DEV_HASH 只取 .config 里 CONFIG_TARGET*=y 行（目标/子目标/设备），第三方插件/普通包的
       # 增删改不影响 key；TOOLCHAIN_CONFIG_HASH 只折入影响工具链产物的配置项；
       # 只有上游 tools/toolchain 变了才换 TOOLCHAIN_HASH。
       # 精确 miss 时按 DEV_PREFIX 前缀暖恢复最近一次缓存的 ccache/dl（等效 restore-keys）。
-      # key 在 restore 阶段算一次并写进 GITHUB_ENV，save 侧直接复用 CACHE_TAG，
-      # 因此 key 用 checkout 里的配置文件（DIY_P2 尚未执行）计算是完全自洽的。
+      # 缓存恢复放在 feeds、DIY、make defconfig 之后，使用最终 .config 计算键，
+      # 避免 DIY 修改工具链选项后误命中旧工具链。
       - name: Restore build cache (release)
         id: restore
         env:
@@ -141,13 +269,13 @@ jobs:
           set +e
           cd /workdir/openwrt
 
-          TOOLCHAIN_HASH="$(git log --pretty=tformat:"%h" -n1 tools toolchain)"
-          [ -z "$TOOLCHAIN_HASH" ] && TOOLCHAIN_HASH="$(git rev-parse --short HEAD)"
+          # 对工具链定义目录做内容指纹，覆盖 DIY 对源码树的本地修改；比仅看最后提交更稳妥。
+          TOOLCHAIN_HASH="$(find tools toolchain -type f -print0 | sort -z | xargs -0 -r sha256sum | sha256sum | cut -c1-16)"
           # 设备身份 hash：只取 CONFIG_TARGET*=y 行。工具链构建结果取决于目标架构，
           # 必须把"目标/子目标/设备"折进 key，防止换设备时命中错误架构的工具链；
           # 但刻意不折入整个 .config —— 第三方插件/普通包的增删改不应导致缓存 miss。
-          # restore 发生在 Load custom configuration 之前，直接从 checkout 里的配置文件取
-          CONFIG_PATH="$GITHUB_WORKSPACE/${CONFIG_FILE}"
+          # 必须读取 DIY 与 make defconfig 完成后的最终配置。
+          CONFIG_PATH="/workdir/openwrt/.config"
 
           if [ -f "$CONFIG_PATH" ]; then
             DEV_CONFIG_LINES="$(
@@ -313,98 +441,45 @@ jobs:
 
           rm -rf /tmp/cache
 
-      # 检查自定义配置与 DIY 脚本；feeds.conf.default 保留上游当前分支的版本。
-      - name: Prepare source and run DIY part 1
+      # 软件包构建树缓存：仅精确键命中才恢复，不使用 restore-keys；clean_cache 时跳过使用。
+      # 键包含上游 commit、feeds commit、最终 .config、工具链源码、DIY 脚本；
+      # 因而仅同一组输入复用 build_dir/目标 staging，配置或源码变化时由 ccache 做安全的编译级复用。
+      - name: Compute package cache fingerprint
+        id: pkgkey
+        if: env.ENABLE_PACKAGE_CACHE == 'true' && env.CLEAN_BUILD_CACHE != 'true'
+        working-directory: /workdir/openwrt
         run: |
-          set -e
-          dump_ctx() {
-            echo "GITHUB_WORKSPACE=${GITHUB_WORKSPACE}"
-            echo "checkout ref: $(git -C "$GITHUB_WORKSPACE" rev-parse --short HEAD 2>/dev/null) $(git -C "$GITHUB_WORKSPACE" rev-parse --abbrev-ref HEAD 2>/dev/null)"
-            echo "--- 工作区顶层 ---"
-            ls -1A "$GITHUB_WORKSPACE" | head -30 || true
-            if [ -d "$GITHUB_WORKSPACE/W6" ]; then
-              echo "--- W6/ 内容 ---"
-              ls -1A "$GITHUB_WORKSPACE/W6" | head -30 || true
+          set -euo pipefail
+          SOURCE_HASH="$(git rev-parse HEAD)"
+          CONFIG_HASH="$(sha256sum .config | cut -c1-16)"
+          TOOLCHAIN_HASH="$(find tools toolchain -type f -print0 | sort -z | xargs -0 -r sha256sum | sha256sum | cut -c1-16)"
+          DIY_HASH="$(sha256sum "$GITHUB_WORKSPACE/$DIY_P1_SH" "$GITHUB_WORKSPACE/$DIY_P2_SH" | sha256sum | cut -c1-16)"
+          FEEDS_HASH="$(for d in feeds/*; do
+            [ -d "$d" ] || continue
+            if git -C "$d" rev-parse HEAD >/dev/null 2>&1; then
+              printf '%s ' "$(git -C "$d" rev-parse HEAD)"
+              git -C "$d" diff HEAD --binary | sha256sum | cut -c1-16
             fi
-          }
-          missing=false
-          for f in "$CONFIG_FILE" "$DIY_P1_SH" "$DIY_P2_SH"; do
-            if [ ! -e "$f" ]; then
-              echo "::error::缺少 $f，无法继续构建"
-              missing=true
-            fi
-          done
-          if [ "$missing" = "true" ]; then
-            dump_ctx
-            exit 1
-          fi
+          done | sort | sha256sum | cut -c1-16)"
+          LOCAL_SOURCE_HASH="$(for p in package target files; do
+            [ -d "$p" ] && find "$p" -type f -print0
+          done | sort -z | xargs -0 -r sha256sum | sha256sum | cut -c1-16)"
+          # 包含缓存分支前缀，避免不同固件分支意外共享构建树。
+          RAW_KEY="${CACHE_PREFIX}|${SOURCE_HASH}|${CONFIG_HASH}|${TOOLCHAIN_HASH}|${DIY_HASH}|${FEEDS_HASH}|${LOCAL_SOURCE_HASH}"
+          KEY_HASH="$(printf '%s' "$RAW_KEY" | sha256sum | cut -c1-32)"
+          echo "key=openwrt-pkg-${KEY_HASH}" >> "$GITHUB_OUTPUT"
+          echo "Package cache key: openwrt-pkg-${KEY_HASH}"
 
-          chmod +x "$DIY_P1_SH"
-          cd openwrt
-          "$GITHUB_WORKSPACE/$DIY_P1_SH"
-
-      - name: Update & Install feeds
-        working-directory: /workdir/openwrt
-        run: |
-          set -e
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a
-
-      # 关掉 rust feed 里的 llvm.download-ci-llvm，避免 CI 上去拉官方 LLVM
-      - name: Fix Rust build
-        working-directory: /workdir/openwrt
-        run: |
-          set -e
-          RUST_MAKEFILE="feeds/packages/lang/rust/Makefile"
-          if [ -f "$RUST_MAKEFILE" ]; then
-            echo "Disabling Rust remote CI LLVM download."
-            sed -i \
-              's/--set=llvm.download-ci-llvm=true/--set=llvm.download-ci-llvm=false/' \
-              "$RUST_MAKEFILE" || true
-          else
-            echo "::notice::没有 $RUST_MAKEFILE，跳过"
-          fi
-
-      - name: Load custom configuration
-        run: |
-          set -e
-          if [ -e files ]; then mv files openwrt/files; fi
-          mv "$CONFIG_FILE" openwrt/.config
-          chmod +x "$DIY_P2_SH"
-          cd openwrt
-          "$GITHUB_WORKSPACE/$DIY_P2_SH"
-
-      # 钉在 v1.0.0 tag 对应的 commit，避免第三方 action 被投毒时自动生效
-      - name: SSH connection to Actions
-        uses: P3TERX/ssh2actions@71006b93bff498b020448ac10964f8a5d0f9f32c # v1.0.0
-        # 设仓库变量 SSH_ACTOR=<你的登录名> 可把 debug shell 收敛到指定账号；留空则沿用宽松行为
-        if: |
-          (github.event.inputs.ssh == 'true' || contains(github.event.action, 'ssh')) &&
-          (vars.SSH_ACTOR == '' || github.actor == vars.SSH_ACTOR)
-        env:
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-
-      - name: Download packages
-        id: package
-        working-directory: /workdir/openwrt
-        run: |
-          set -e
-          make defconfig
-
-          # 确保 ccache 生效，且目录与缓存恢复/保存路径一致（$(TOPDIR)/.ccache）
-          sed -i -e '/^CONFIG_CCACHE=/d' -e '/^CONFIG_CCACHE_DIR=/d' .config
-          cat >> .config <<'EOF'
-          CONFIG_CCACHE=y
-          CONFIG_CCACHE_DIR="/workdir/openwrt/.ccache"
-          EOF
-
-          make defconfig
-          make download -j"$(nproc)" || make download -j1 V=s   # 高并发对部分下载镜像会间歇失败，低并发重试一次
-
-          # 清掉 <1KB 的坏文件（错误页之类），排除 dl/go-mod-cache（里面的锁/元数据本就很小）
-          # 注意不能写成 -delete：-delete 隐含 -depth，会让 -prune 失效（find 会直接报错退出）
-          find dl -path dl/go-mod-cache -prune -o -type f -size -1024c -print -exec rm -f {} + || true
+      - name: Restore package build tree
+        id: package_cache
+        if: env.ENABLE_PACKAGE_CACHE == 'true' && env.CLEAN_BUILD_CACHE != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            /workdir/openwrt/build_dir
+            /workdir/openwrt/staging_dir/target-*
+            /workdir/openwrt/staging_dir/packages
+          key: ${{ steps.pkgkey.outputs.key }}
 
       - name: Compile the firmware
         id: compile
@@ -437,6 +512,17 @@ jobs:
 
           echo "===== ccache 编译统计 ====="
           ccache -s
+
+      - name: Save package build tree
+        if: env.ENABLE_PACKAGE_CACHE == 'true' && env.CLEAN_BUILD_CACHE != 'true' && env.SKIP_CACHE_SAVING != 'true' && steps.compile.outputs.status == 'success' && steps.package_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            /workdir/openwrt/build_dir
+            /workdir/openwrt/staging_dir/target-*
+            /workdir/openwrt/staging_dir/packages
+          key: ${{ steps.pkgkey.outputs.key }}
 
       # 保存缓存：命中时只滚动 ccache/dl，未命中时整包重建。失败不影响产物。
       - name: Save build cache (release)
