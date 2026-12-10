@@ -40,9 +40,9 @@ env:
   # repository_dispatch 拿不到 inputs，第二路走 client_payload
   REPO_BRANCH: ${{ github.event.inputs.branch || github.event.client_payload.branch || 'v25.12.2' }}
   # ===== 需要按你的仓库实际情况确认的三行 =====
-  CONFIG_FILE: W6/w6x.config
+  CONFIG_FILE: W6/im2512.config
   DIY_P1_SH: W6/diy-part1.sh
-  DIY_P2_SH: W6/diy-part5.sh
+  DIY_P2_SH: W6/diy-part2.sh
   UPLOAD_FIRMWARE: "true"
   # 不跨 branch / 插件配置复用 build_dir 与 target staging，避免旧构建产物污染。
   # 编译增量复用交给 ccache；工具链与下载文件由下方共享 Release 缓存复用。
