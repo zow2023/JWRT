@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       branch:
-        description: "Xwrt Branch / Tag（如 v25.12.2）"
+        description: "Iwrt Branch / Tag（如 v25.12.2）"
         required: true
-        default: "master"
+        default: "v25.12.2"
         type: string
       ssh:
         description: "Actions SSH debug"
@@ -28,7 +28,7 @@ on:
 
 # 避免相同分支同时运行时互相覆盖缓存 Release
 concurrency:
-  group: w6-predator-${{ github.event.inputs.branch || github.event.client_payload.branch || 'master' }}
+  group: w6-${{ github.event.inputs.branch || github.event.client_payload.branch || 'v25.12.2' }}
   cancel-in-progress: false
 
 permissions:
@@ -36,9 +36,9 @@ permissions:
   actions: write        # Delete workflow runs 需要
 
 env:
-  REPO_URL: https://github.com/x-wrt/x-wrt
+  REPO_URL: https://github.com/immortalwrt/immortalwrt
   # repository_dispatch 拿不到 inputs，第二路走 client_payload
-  REPO_BRANCH: ${{ github.event.inputs.branch || github.event.client_payload.branch || 'master' }}
+  REPO_BRANCH: ${{ github.event.inputs.branch || github.event.client_payload.branch || 'v25.12.2' }}
 
   # ===== 需要按你的仓库实际情况确认的三行 =====
   CONFIG_FILE: W6/w6x.config
@@ -53,7 +53,7 @@ env:
   TZ: Asia/Shanghai
 
   # 缓存 Release：按分支隔离，切分支时新旧缓存共存，超过保留期自动清理
-  CACHE_PREFIX: w6-predator-imm-${{ github.event.inputs.branch || github.event.client_payload.branch || 'v25.12.2' }}-cache-openwrt
+  CACHE_PREFIX: w6-${{ github.event.inputs.branch || github.event.client_payload.branch || 'v25.12.2' }}-cache-openwrt
   CACHE_RETENTION_DAYS: '30'
 
 jobs:
@@ -125,10 +125,13 @@ jobs:
           mkdir -p /workdir/openwrt/.ccache /workdir/openwrt/dl
 
       # 缓存 = 工具链 + ccache + dl，存在 GitHub Release 里。
-      # key：${CACHE_PREFIX}-${DEV_HASH}-${TOOLCHAIN_HASH}，其中
+      # key：${CACHE_PREFIX}-${DEV_HASH}-${TOOLCHAIN_CONFIG_HASH}-${TOOLCHAIN_HASH}，其中
       # DEV_HASH 只取 .config 里 CONFIG_TARGET*=y 行（目标/子目标/设备），第三方插件/普通包的
-      # 增删改不影响 key；只有上游 tools/toolchain 变了才换 TOOLCHAIN_HASH。
+      # 增删改不影响 key；TOOLCHAIN_CONFIG_HASH 只折入影响工具链产物的配置项；
+      # 只有上游 tools/toolchain 变了才换 TOOLCHAIN_HASH。
       # 精确 miss 时按 DEV_PREFIX 前缀暖恢复最近一次缓存的 ccache/dl（等效 restore-keys）。
+      # key 在 restore 阶段算一次并写进 GITHUB_ENV，save 侧直接复用 CACHE_TAG，
+      # 因此 key 用 checkout 里的配置文件（DIY_P2 尚未执行）计算是完全自洽的。
       - name: Restore build cache (release)
         id: restore
         env:
@@ -151,7 +154,7 @@ jobs:
               grep -E '^CONFIG_TARGET[^=]*=y$' "$CONFIG_PATH" |
                 sort || true
             )"
-          
+
             if [ -n "$DEV_CONFIG_LINES" ]; then
               DEV_HASH="$(
                 printf '%s\n' "$DEV_CONFIG_LINES" |
@@ -171,7 +174,7 @@ jobs:
                   "$CONFIG_PATH" 2>/dev/null |
               sort || true
           )"
-          
+
           if [ -n "$TOOLCHAIN_CONFIG_LINES" ]; then
               TOOLCHAIN_CONFIG_HASH="$(
                   printf '%s\n' "$TOOLCHAIN_CONFIG_LINES" |
@@ -196,9 +199,11 @@ jobs:
           echo "Device prefix: ${DEV_PREFIX}"
 
           if [ "$CLEAN_CACHE" = "true" ]; then
-            echo "clean_cache=true: delete all ${DEV_PREFIX}* releases, skip restore/save"
-            gh release list -R "$GITHUB_REPOSITORY" --json tagName --jq '.[].tagName' 2>/dev/null \
-              | grep -F "${DEV_PREFIX}" \
+            # 清理范围与输入语义对齐：删除本分支（CACHE_PREFIX）下所有缓存 Release，
+            # 尾部 - 锚定防止子串误伤其他前缀
+            echo "clean_cache=true: delete all ${CACHE_PREFIX}-* releases, skip restore/save"
+            gh release list -R "$GITHUB_REPOSITORY" --json tagName --limit 200 -q '.[].tagName' 2>/dev/null \
+              | grep -F "${CACHE_PREFIX}-" \
               | while IFS= read -r tag; do
                   echo "deleting cache release: $tag"
                   gh release delete "$tag" -R "$GITHUB_REPOSITORY" -y --cleanup-tag || true
@@ -212,8 +217,10 @@ jobs:
 
           if ! gh release view "$CACHE_TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             # 精确 key miss：按设备前缀暖恢复最近一次缓存（等效 restore-keys 前缀匹配）。
-            # 只恢复 ccache/dl，工具链重编 —— ccache 会把重编成本压到最低
-            RESTORE_TAG="$(gh release list -R "$GITHUB_REPOSITORY" --json tagName --limit 200 -q '.[].tagName' 2>/dev/null \
+            # 只恢复 ccache/dl，工具链重编 —— ccache 会把重编成本压到最低。
+            # 显式按创建时间倒序，不依赖 gh release list 的默认排序假设
+            RESTORE_TAG="$(gh release list -R "$GITHUB_REPOSITORY" --json tagName,createdAt --limit 200 \
+              -q 'sort_by(.createdAt) | reverse | .[].tagName' 2>/dev/null \
               | grep -F "${DEV_PREFIX}-" | head -1 || true)"
             if [ -z "$RESTORE_TAG" ]; then
               echo "Cache miss: no cache for this device yet, will build from scratch"
@@ -242,10 +249,17 @@ jobs:
               exit 0
             fi
 
-            # 打包时用 -C staging_dir（归档顶层是裸的 host*/tool*），所以必须解到 staging_dir
+            # 打包时用 -C staging_dir（归档顶层是裸的 host*/tool*），所以必须解到 staging_dir。
+            # set +e 下必须显式检查退出码：corrupt/缺卷时若静默继续，
+            # 残缺的 staging_dir 会被当成命中，后面 sed 剥掉依赖后构建才会爆
             mkdir -p /workdir/openwrt/staging_dir
-            cat /tmp/cache/toolchain.tar.zst-* | tar -I zstd -xf - -C /workdir/openwrt/staging_dir
-            echo "Toolchain cache restored"
+            if cat /tmp/cache/toolchain.tar.zst-* | tar -I zstd -xf - -C /workdir/openwrt/staging_dir; then
+              echo "Toolchain cache restored"
+            else
+              echo "WARNING: toolchain archive corrupt, treating as cache miss"
+              rm -rf /workdir/openwrt/staging_dir /tmp/cache
+              exit 0
+            fi
           fi
 
           # 解包失败（corrupt 归档）不能静默带病继续：ccache 丢弃即可，dl 同理
@@ -271,8 +285,9 @@ jobs:
           if [ "$TC_FULL" = "1" ]; then
             if ! ls -d /workdir/openwrt/staging_dir/tool* >/dev/null 2>&1; then
               echo "staging_dir/tool* NOT restored, treating as cache miss, will build toolchain from scratch"
+              # 注意：绝不能写 rm -rf /workdir/openwrt/tool* —— 源码树顶层的 tools/、toolchain/
+              # 是构建定义目录，tool* 会把源码删掉；工具链产物只在 staging_dir/ 下，上面已删
               rm -rf /workdir/openwrt/staging_dir /tmp/cache
-              rm -rf /workdir/openwrt/host* /workdir/openwrt/tool*
               exit 0
             fi
 
@@ -431,6 +446,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CLEAN_CACHE: ${{ github.event.inputs.clean_cache || github.event.client_payload.clean_cache }}
           SKIP_SAVING: ${{ github.event.inputs.skip_saving || github.event.client_payload.skip_saving }}
+          # hit 走 env 传入而不是在 run 里内联 ${{ }} 表达式，避免注入进 shell
+          RESTORE_HIT: ${{ steps.restore.outputs.hit }}
         working-directory: /workdir/openwrt
         run: |
           set -e
@@ -453,7 +470,7 @@ jobs:
           fi
 
           # 只有未命中时才重新打包工具链（命中时 Release 里已经有了）
-          if [ "${{ steps.restore.outputs.hit }}" != "1" ]; then
+          if [ "$RESTORE_HIT" != "1" ]; then
             ( cd staging_dir && ls -d host* tool* ) > /tmp/tc_list 2>/dev/null || true
             if [ -s /tmp/tc_list ]; then
               # 故意分词：tc_list 每行一个目录名，需要展开成多个参数
@@ -472,7 +489,7 @@ jobs:
           done
           ls -lh /tmp/cacheout
 
-          if [ "${{ steps.restore.outputs.hit }}" = "1" ]; then
+          if [ "$RESTORE_HIT" = "1" ]; then
             # 命中：工具链资产不动，只滚动 ccache 与 dl（先传新，成功后删多余旧卷）
             OLD_ASSETS="$(gh release view "$CACHE_TAG" -R "$GITHUB_REPOSITORY" \
               --json assets -q '.assets[].name' 2>/dev/null || true)"
@@ -504,10 +521,11 @@ jobs:
                 esac
               done
             fi
-            # 命中也要刷新 Release 的最后使用时间，否则按时间清理会误删在用的缓存
+            # 命中也要刷新 Release 的最后使用时间，否则按时间清理会误删在用的缓存。
+            # 只吞 stdout，保留 stderr：刷新失败时至少能在日志里看到原因
             gh release edit "$CACHE_TAG" -R "$GITHUB_REPOSITORY" \
               --notes "build cache: prefix=${CACHE_PREFIX} tag=${CACHE_TAG} last-used=$(date -u +%FT%TZ)" \
-              >/dev/null 2>&1 || true
+              >/dev/null || true
             echo "ccache + dl cache updated (toolchain unchanged)"
           else
             # 未命中：重建整个 Release
@@ -524,16 +542,18 @@ jobs:
             echo "full cache saved (toolchain + ccache + dl)"
           fi
 
-          # 清理长期未使用的旧缓存：按"最后使用时间"算，避免把正在复用的缓存删掉
+          # 清理长期未使用的旧缓存：按"最后使用时间"算，避免把正在复用的缓存删掉。
+          # 保留天数给兜底值，防止 env 层漏配时清理静默失效
+          RETENTION_DAYS="${CACHE_RETENTION_DAYS:-30}"
           echo "===== 清理旧缓存 Release ====="
           gh release list -R "$GITHUB_REPOSITORY" --json tagName --limit 200 -q '.[].tagName' \
-            | grep -F "${CACHE_PREFIX}" | grep -v -F -x "$CACHE_TAG" \
+            | grep -F "${CACHE_PREFIX}-" | grep -v -F -x "$CACHE_TAG" \
             | while IFS= read -r old_tag; do
                 last="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$old_tag" \
                           --jq '[.updated_at] + [.assets[].updated_at] | max' 2>/dev/null)" || continue
                 [ -n "$last" ] || continue
                 age=$(( ( $(date +%s) - $(date -d "$last" +%s) ) / 86400 ))
-                if [ "$age" -ge "${CACHE_RETENTION_DAYS}" ]; then
+                if [ "$age" -ge "$RETENTION_DAYS" ]; then
                   echo "deleting stale cache release (${age}d unused): $old_tag"
                   gh release delete "$old_tag" -R "$GITHUB_REPOSITORY" -y --cleanup-tag || true
                 fi
