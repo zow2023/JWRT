@@ -36,11 +36,11 @@ permissions:
   actions: write   # Delete workflow runs 需要
 
 env:
-  REPO_URL: https://github.com/immortalwrt/immortalwrt
+  REPO_URL: https://github.com/x-wrt/x-wrt
   # repository_dispatch 拿不到 inputs，第二路走 client_payload
   REPO_BRANCH: ${{ github.event.inputs.branch || github.event.client_payload.branch || 'v25.12.2' }}
   # ===== 需要按你的仓库实际情况确认的三行 =====
-  CONFIG_FILE: W6/im2512.config
+  CONFIG_FILE: W6/w6x.config
   DIY_P1_SH: W6/diy-part1.sh
   DIY_P2_SH: W6/diy-part2.sh
   UPLOAD_FIRMWARE: "true"
