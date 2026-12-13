@@ -525,7 +525,7 @@ jobs:
             echo "Cache saving disabled by input"
             exit 0
           fi
-
+      
           # [P3] 工具链打包函数：miss 路径与上传失败 fallback 共用。
           # 全部使用绝对路径，不受后续 cd /tmp/cacheout 影响。
           package_toolchain() {
@@ -539,17 +539,16 @@ jobs:
             echo "::warning::staging_dir has no host*/tool* directories; toolchain cache will not be saved"
             return 1
           }
-
+      
           # 命中缓存必须对应当前新格式 Release；否则降级为完整保存，避免上传到不存在的 Release。
           if [ "$RESTORE_HIT" = "1" ] && ! gh release view "$CACHE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Target Release missing; fall back to full cache save"
             RESTORE_HIT=0
           fi
-
+      
           rm -rf /tmp/cacheout
           mkdir -p /tmp/cacheout
           shopt -s nullglob
-
           if [ -d .ccache ]; then
             tar -I 'zstd -T0 -1' -cf /tmp/cacheout/ccache_topdir.tar.zst -C . .ccache
           fi
@@ -557,11 +556,10 @@ jobs:
           if [ -d dl ]; then
             tar -I 'zstd -T0 -1' -cf /tmp/cacheout/dl.tar.zst --exclude='dl/go-mod-cache' -C . dl
           fi
-
           if [ "$RESTORE_HIT" != "1" ]; then
             package_toolchain || true
           fi
-
+      
           cd /tmp/cacheout
           for f in *.tar.zst; do
             [ -f "$f" ] || continue
@@ -569,7 +567,7 @@ jobs:
             rm -f "$f"
           done
           ls -lh
-
+      
           if [ "$RESTORE_HIT" = "1" ]; then
             OLD_ASSETS="$(gh release view "$CACHE_TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' 2>/dev/null || true)"
             CCACHE_VOLS=(ccache_topdir.tar.zst-*)
@@ -585,7 +583,9 @@ jobs:
                   gh release delete "$CACHE_TAG" -R "$GITHUB_REPOSITORY" -y --cleanup-tag || true
                   rm -f toolchain.tar.zst* 2>/dev/null || true
                   if package_toolchain; then
-                    ASSETS=(toolchain.tar.zst-* ccache_topdir.tar.zst-* dl.tar.zst-*)
+                    # 修复：toolchain.tar.zst-* 会把 .sha256 也匹配进来导致同名资产重复上传(422)，
+                    # 用 -0* 只匹配 split -d 生成的数字分卷（-000/-001/...）。
+                    ASSETS=(toolchain.tar.zst-0* ccache_topdir.tar.zst-* dl.tar.zst-*)
                     if [ -f toolchain.tar.zst.sha256 ]; then
                       ASSETS+=(toolchain.tar.zst.sha256)
                     fi
@@ -622,22 +622,55 @@ jobs:
             fi
           else
             gh release delete "$CACHE_TAG" -R "$GITHUB_REPOSITORY" -y --cleanup-tag || true
-            # [P2] manifest 是字面量而非 glob，nullglob 不生效；必须存在性检查后才追加，
-            # 否则工具链归档未生成时 gh release create 会因找不到该文件整体失败，
-            # 连 ccache/dl 也一起存不上。
-            ASSETS=(toolchain.tar.zst-* ccache_topdir.tar.zst-* dl.tar.zst-*)
+            # 修复：toolchain.tar.zst-* glob 会把 .sha256 也匹配进来导致同名资产重复上传(422)，
+            # 这里显式排除 sha256，最后单独追加一次。
+            ASSETS=()
+            for f in toolchain.tar.zst-*; do
+              case "$f" in *.sha256) continue ;; esac
+              ASSETS+=("$f")
+            done
+            ASSETS+=(ccache_topdir.tar.zst-* dl.tar.zst-*)
             if [ -f toolchain.tar.zst.sha256 ]; then
               ASSETS+=(toolchain.tar.zst.sha256)
             fi
             if [ "${#ASSETS[@]}" -gt 0 ]; then
-              NOTES="build cache: prefix=${CACHE_PREFIX} tag=${CACHE_TAG} last-used=$(date -u +%FT%TZ)"
-              gh release create "$CACHE_TAG" -R "$GITHUB_REPOSITORY" \
-                --title "OpenWrt build cache (W6 xwrt)" --notes "$NOTES" --prerelease \
-                "${ASSETS[@]}" || echo "WARNING: cache Release creation failed (non-fatal)"
+              # 先建空 Release，创建与上传解耦（view 检查防御 delete 失败的极端情况）
+              if ! gh release view "$CACHE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+                gh release create "$CACHE_TAG" -R "$GITHUB_REPOSITORY" \
+                  --title "OpenWrt build cache (W6 xwrt)" \
+                  --notes "build cache: prefix=${CACHE_PREFIX} tag=${CACHE_TAG} last-used=$(date -u +%FT%TZ)" \
+                  --prerelease || true
+              fi
+              # 逐资产上传，失败项进入下一轮重试（共 3 轮）；uploaded 兼作去重
+              uploaded=""
+              ok=0
+              for n in 1 2 3; do
+                pending=0
+                for a in "${ASSETS[@]}"; do
+                  case "$uploaded" in *" $a "*) continue ;; esac
+                  if gh release upload "$CACHE_TAG" -R "$GITHUB_REPOSITORY" --clobber "$a"; then
+                    uploaded="$uploaded $a "
+                  else
+                    echo "Upload attempt $n failed for $a; will retry"
+                    pending=1
+                  fi
+                done
+                if [ "$pending" = "0" ]; then ok=1; break; fi
+                sleep 15
+              done
+              if [ "$ok" != "1" ]; then
+                echo "::warning::some cache assets failed to upload after 3 attempts (non-fatal)"
+              else
+                gh release edit "$CACHE_TAG" -R "$GITHUB_REPOSITORY" \
+                  --notes "build cache: prefix=${CACHE_PREFIX} tag=${CACHE_TAG} last-used=$(date -u +%FT%TZ)" \
+                  >/dev/null || true
+              fi
+            else
+              echo "::warning::no cache archives generated; cache not updated"
             fi
             echo "Full cache save attempted (toolchain + ccache + dl)"
           fi
-
+      
           # 分页清理过期缓存；按 Release/资产最后更新时间判断，而不是创建时间。
           RETENTION_DAYS="${CACHE_RETENTION_DAYS:-30}"
           echo "===== Prune stale cache Releases (retention=${RETENTION_DAYS}d) ====="
@@ -660,6 +693,7 @@ jobs:
             fi
           done
           echo "===== Cache cleanup complete ====="
+
 
       - name: Organize firmware files
         id: organize
