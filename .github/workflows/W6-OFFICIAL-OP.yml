@@ -353,9 +353,30 @@ jobs:
             invalidate
             give_up "clean_cache=true: 已删除缓存 Release, 本轮冷编译"
           fi
-          if ! gh release download "$TOOLCHAIN_TAG" -R "$GITHUB_REPOSITORY" -D /tmp/tcache \
-               -p 'toolchain.tar.zst-*'; then
-            give_up "Cache miss: ${TOOLCHAIN_TAG} 不存在或下载失败, 将完整编译工具链"
+
+          # 空 Release 自愈：上一轮"建了 Release 但分卷没传上去"会把后续所有运行永久卡成冷编译
+          if release_exists "$TOOLCHAIN_TAG"; then
+            asset_n="$(gh release view "$TOOLCHAIN_TAG" -R "$GITHUB_REPOSITORY" \
+                        --json assets -q '.assets|length' 2>/dev/null || echo 0)"
+            echo "release ${TOOLCHAIN_TAG} 现有资产数: ${asset_n:-0}"
+            if [ "${asset_n:-0}" -eq 0 ]; then
+              echo "::warning::缓存 Release 存在但资产数为 0（上一轮上传未完成），删除后本轮冷编译"
+              gh release delete "$TOOLCHAIN_TAG" -R "$GITHUB_REPOSITORY" -y --cleanup-tag || true
+            fi
+          else
+            echo "release ${TOOLCHAIN_TAG} 不存在, 本轮冷编译"
+          fi
+
+          # 分清三种失败：Release 不存在 / 资产为空 / 有资产但无匹配分卷，坏缓存一律删除
+          if ! DL_OUT="$(gh release download "$TOOLCHAIN_TAG" -R "$GITHUB_REPOSITORY" \
+                           -D /tmp/tcache -p 'toolchain.tar.zst-*' 2>&1)"; then
+            echo "$DL_OUT"
+            case "$DL_OUT" in
+              *"release not found"*)                give_up "Cache miss: ${TOOLCHAIN_TAG} 不存在, 冷编译" ;;
+              *"no assets to download"*)             invalidate; give_up "Cache miss: Release 资产为空, 已删除并冷编译" ;;
+              *"no assets match the file pattern"*)  invalidate; give_up "Cache miss: 无 toolchain 分卷(仅 dl/ccache), 已删除并冷编译" ;;
+              *)                                     give_up "Cache miss: 下载失败: ${DL_OUT}" ;;
+            esac
           fi
           gh release download "$TOOLCHAIN_TAG" -R "$GITHUB_REPOSITORY" -D /tmp/tcache \
             -p 'ccache.tar.zst-*' >/dev/null 2>&1 || echo "::notice::无 ccache 资产, 跳过"
@@ -577,6 +598,10 @@ jobs:
             HOST_CHANGED=true
           fi
           echo "HOST_CHANGED=${HOST_CHANGED} (TOOLCHAIN_EXISTS=${TOOLCHAIN_EXISTS})"
+          # 打包前先量磁盘：ENOSPC 是"建了 Release 却传不上去"的头号原因
+          df -h /tmp /workdir 2>/dev/null | sed -n '1,4p' || true
+          FREE_MB="$(df -Pm /tmp | awk 'NR==2{print $4}')"
+          echo "free /tmp = ${FREE_MB}MB"
           rm -rf /tmp/cacheout && mkdir -p /tmp/cacheout
           shopt -s nullglob
           if [ "$HOST_CHANGED" = "true" ]; then
@@ -598,16 +623,42 @@ jobs:
               echo "::warning::缺少 staging_dir/host 或 staging_dir/toolchain-*, 不生成工具链缓存"
             fi
           fi
+          # 打包失败（多半是磁盘不足）就不要继续建 Release，否则只会留下 0 资产的空缓存
+          if [ "$HOST_CHANGED" = "true" ] && [ ! -f /tmp/cacheout/toolchain.tar.zst ]; then
+            echo "::error::HOST_CHANGED=true 但工具链归档未生成（ENOSPC 或打包失败），本轮不回写缓存"
+            rm -rf /tmp/cacheout
+            exit 1
+          fi
           if [ -d dl ]; then pack dl dl; fi
           if [ -d .ccache ]; then pack ccache .ccache; fi
           COMMIT="$(git rev-parse --short HEAD)"
           split_archives /tmp/cacheout
+          # 没有任何分卷就不建 Release：从结构上消除"空 Release 把后续运行卡死"这个状态
+          cd /tmp/cacheout
+          if ! compgen -G '*.tar.zst-*' >/dev/null; then
+            echo "::error::没有生成任何缓存分卷，本轮不回写缓存"
+            cd /workdir/openwrt; rm -rf /tmp/cacheout
+            exit 1
+          fi
+          ls -lh ./*.tar.zst-* | head -20
           ensure_release "$TOOLCHAIN_TAG" "OpenWrt build cache (W6-OFFICIAL)" \
             "tag=${TOOLCHAIN_TAG} commit=${COMMIT} date=$(date -u +%FT%TZ)"
-          cd /tmp/cacheout
-          if [ "$HOST_CHANGED" = "true" ]; then sync_prefix "$TOOLCHAIN_TAG" toolchain || true; fi
-          sync_prefix "$TOOLCHAIN_TAG" dl || true
-          sync_prefix "$TOOLCHAIN_TAG" ccache || true
+          UPLOAD_FAIL=0
+          if [ "$HOST_CHANGED" = "true" ]; then sync_prefix "$TOOLCHAIN_TAG" toolchain || UPLOAD_FAIL=1; fi
+          sync_prefix "$TOOLCHAIN_TAG" dl     || UPLOAD_FAIL=1
+          sync_prefix "$TOOLCHAIN_TAG" ccache || UPLOAD_FAIL=1
+          # 收尾断言：绝不把空/半截 Release 留给下一轮
+          CNT="$(gh release view "$TOOLCHAIN_TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets|length' 2>/dev/null || echo 0)"
+          echo "上传后资产数: ${CNT:-0} (UPLOAD_FAIL=${UPLOAD_FAIL})"
+          if [ "${CNT:-0}" -eq 0 ]; then
+            echo "::error::缓存 Release 资产数为 0，删除以免后续运行永久 Cache miss"
+            gh release delete "$TOOLCHAIN_TAG" -R "$GITHUB_REPOSITORY" -y --cleanup-tag || true
+            cd /workdir/openwrt; rm -rf /tmp/cacheout
+            exit 1
+          fi
+          if [ "$UPLOAD_FAIL" = "1" ]; then
+            echo "::warning::部分资产上传失败，Release 已有 ${CNT} 个资产可继续复用（下一轮会补传剩余分卷）"
+          fi
           cd /workdir/openwrt
           echo "缓存回写完成 (HOST_CHANGED=${HOST_CHANGED})"
           rm -rf /tmp/cacheout
