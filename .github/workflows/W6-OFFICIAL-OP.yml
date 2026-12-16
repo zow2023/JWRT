@@ -545,15 +545,15 @@ jobs:
           }
           echo "status=success" >> "$GITHUB_OUTPUT"
           date +"end %T"
-          DEVICE_NAME=$(grep -E '^CONFIG_TARGET_DEVICE_[A-Za-z0-9_-]+_DEVICE_[A-Za-z0-9_-]+=y' .config 2>/dev/null \
-                      | sed -E 's/^CONFIG_TARGET_DEVICE_[A-Za-z0-9_-]+_DEVICE_([A-Za-z0-9_-]+)=y/\1/' \
-                      | head -n 1)
-          
+          DEVICE_NAME="$(grep -m1 -E '^CONFIG_TARGET_DEVICE_[A-Za-z0-9_-]+_DEVICE_[A-Za-z0-9_-]+=y[[:space:]]*$' .config 2>/dev/null \
+                      | sed -E 's/^CONFIG_TARGET_DEVICE_[A-Za-z0-9_-]+_DEVICE_([A-Za-z0-9_-]+)=y[[:space:]]*$/\1/' \
+                      || true)"
+                                
           if [ -n "$DEVICE_NAME" ]; then
             echo "DEVICE_NAME=_${DEVICE_NAME}" >> "$GITHUB_ENV"
             echo "已解析到设备后缀: _${DEVICE_NAME}"
           else
-            echo "::warning::未解析到 DEVICE_NAME（多设备或自定义 profile？）"
+            echo "::warning::未解析到 DEVICE_NAME（多设备或自定义 profile？），ARTIFACT_SUFFIX 将回落到 _unknown"
           fi
 
           echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> "$GITHUB_ENV"
@@ -640,7 +640,7 @@ jobs:
             cd /workdir/openwrt; rm -rf /tmp/cacheout
             exit 1
           fi
-          ls -lh ./*.tar.zst-* | head -20
+          ls -lh ./*.tar.zst-* 2>/dev/null | head -20 || true
           ensure_release "$TOOLCHAIN_TAG" "OpenWrt build cache (W6-OFFICIAL)" \
             "tag=${TOOLCHAIN_TAG} commit=${COMMIT} date=$(date -u +%FT%TZ)"
           UPLOAD_FAIL=0
@@ -762,8 +762,10 @@ jobs:
 
       - name: Delete workflow runs
         if: always()
-        continue-on-error: true
-        uses: Mattraks/delete-workflow-runs@93cc6b310f2e1f16ade2cf51be59f08a95475721
+        uses: Mattraks/delete-workflow-runs@v2
         with:
-          retain_days: 1
-          keep_minimum_runs: 3
+          token: ${{ secrets.GITHUB_TOKEN }}
+          repository: ${{ github.repository }}
+          retain_days: 0
+          keep_minimum_runs: 1
+        continue-on-error: true
