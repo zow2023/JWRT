@@ -712,13 +712,7 @@ jobs:
       - name: Delete workflow runs
         if: always()
         continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          # 保留最近 3 次，其余超过 1 天的全删
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs?per_page=100" \
-            --jq '.workflow_runs[] | select(.created_at < (now - 86400 | todateiso8601)) | .id' \
-            | tail -n +4 \
-            | while read -r id; do
-                gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/runs/$id" || true
-              done
+        uses: Mattraks/delete-workflow-runs@93cc6b310f2e1f16ade2cf51be59f08a95475721
+        with:
+          retain_days: 1
+          keep_minimum_runs: 3
