@@ -67,7 +67,7 @@ jobs:
     # 注意：同一 group 里排队中的旧 run 仍会被 GitHub 自动取消，cancel-in-progress 管不到。
     # group 必须和 env.REPO_BRANCH 用同一套 fallback，否则两种触发方式会落进不同的组而并发互踩。
     concurrency:
-      group: w6-official-build-${{ github.event.inputs.branch || github.event.client_payload.branch || 'default' }}
+      group: w6-official-build-${{ github.event.inputs.branch || github.event.client_payload.branch || 'v25.12.6' }}
       cancel-in-progress: false
     steps:
       - name: Checkout
@@ -390,8 +390,12 @@ jobs:
           cd /workdir/openwrt
           # 解压后自检：光有目录不够，必须有交叉 gcc
           if ! compgen -G 'staging_dir/toolchain-*/bin/*-gcc' >/dev/null; then
-            invalidate; give_up "工具链解压后缺 *-gcc, 按未命中处理"
+            invalidate
+            rm -rf /workdir/openwrt/staging_dir /workdir/openwrt/build_dir/host \
+                   /workdir/openwrt/build_dir/hostpkg
+            give_up "工具链解压后缺 *-gcc, 按未命中处理"
           fi
+
           if grep -qE '\$\(tool[^)]*/stamp-(compile|install)\)' Makefile; then
             sed -i -E 's/ \$\(tool[^)]*\/stamp-(compile|install)\)//g' Makefile
             echo "Toolchain stamp 依赖已剥离, 工具链编译将跳过"
@@ -482,9 +486,8 @@ jobs:
           make defconfig
           mkdir -p dl
           drop_bogus_dl
-          make download -j8 || {
-            drop_bogus_dl
-            make download -j1 V=s
+          make download -j8 || { drop_bogus_dl; make download -j1 V=s; } || {
+            echo "::error::源码包下载失败"; exit 1
           }
           drop_bogus_dl
 
@@ -514,16 +517,24 @@ jobs:
           ccache -p | grep -Ei 'cache_dir|max_size|compiler_check|hash_dir|base_dir|sloppiness|compression' || true
           ccache -z
           export FORCE_UNSAFE_CONFIGURE=1
-          make -j"$(nproc)" || make -j1 V=s
+          make -j"$(nproc)" || make -j1 V=s || {
+            echo "::error::编译失败"
+            date +"fail %T"
+            exit 1
+          }
           echo "status=success" >> "$GITHUB_OUTPUT"
           date +"end %T"
-          grep -E '^CONFIG_TARGET_DEVICE_[A-Za-z0-9_]+_DEVICE_[A-Za-z0-9_]+=y' .config \
-            | sed -r 's/.*DEVICE_(.*)=y/\1/' | head -1 > DEVICE_NAME || true
-          if [ -s DEVICE_NAME ]; then
-            echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> "$GITHUB_ENV"
+          DEVICE_NAME=$(grep -E '^CONFIG_TARGET_DEVICE_[A-Za-z0-9_-]+_DEVICE_[A-Za-z0-9_-]+=y' .config 2>/dev/null \
+                      | sed -E 's/^CONFIG_TARGET_DEVICE_[A-Za-z0-9_-]+_DEVICE_([A-Za-z0-9_-]+)=y/\1/' \
+                      | head -n 1)
+          
+          if [ -n "$DEVICE_NAME" ]; then
+            echo "DEVICE_NAME=_${DEVICE_NAME}" >> "$GITHUB_ENV"
+            echo "已解析到设备后缀: _${DEVICE_NAME}"
           else
             echo "::warning::未解析到 DEVICE_NAME（多设备或自定义 profile？）"
           fi
+
           echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> "$GITHUB_ENV"
 
       - name: ccache diagnostics
@@ -650,31 +661,6 @@ jobs:
           cd /workdir/openwrt
           rm -rf /tmp/cacheout
 
-      - name: Cache report
-        if: always()
-        working-directory: /workdir/openwrt
-        run: |
-          {
-            echo "### W6-OFFICIAL 缓存报告"
-            echo ""
-            echo "| 项目 | 值 |"
-            echo "| --- | --- |"
-            echo "| Cache scope | ${CACHE_SCOPE:-n/a} |"
-            echo "| Toolchain tag | ${TOOLCHAIN_TAG:-n/a} |"
-            echo "| Build tag | ${BUILD_TAG:-n/a} |"
-            echo "| 工具链命中 | ${TOOLCHAIN_EXISTS:-n/a} |"
-            echo "| target 增量命中 | ${BUILD_EXISTS:-n/a} |"
-            echo "| 主源码树 hash（参与 key） | ${SOURCE_HASH:-n/a} |"
-            echo "| 工具链选项 hash（参与 key） | ${TOOLCHAIN_CONFIG_HASH:-n/a} |"
-            echo "| .config hash（不参与 key） | ${CONFIG_HASH:-n/a} |"
-            echo "| 内核 config hash（参与 key） | ${KERNEL_CFG_HASH:-n/a} |"
-            echo "| .ccache 体积 | $(du -sh .ccache 2>/dev/null | cut -f1) |"
-            echo ""
-            echo '```'
-            CCACHE_DIR=/workdir/openwrt/.ccache ccache -s 2>/dev/null || true
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
       - name: Organize files
         id: organize
         if: steps.compile.outputs.status == 'success' && env.UPLOAD_FIRMWARE == 'true'
@@ -686,22 +672,25 @@ jobs:
             echo "::error::bin/targets 下没有输出目录"
             exit 1
           fi
-          # 多 target 目录时逐个搬到 out/<subtarget>/<target>/，别只传第一个（DEVICE_NAME 可能对不上）
           OUT=/workdir/out
           rm -rf "$OUT"; mkdir -p "$OUT"
-          for d in "${dirs[@]}"; do
-            rel="${d#/workdir/openwrt/bin/targets/}"
-            rm -rf "$d/packages"
-            mkdir -p "$OUT/$(dirname "$rel")"
-            mv "$d" "$OUT/$rel"
-          done
-          echo "FIRMWARE=$OUT" >> "$GITHUB_ENV"
           if [ ${#dirs[@]} -eq 1 ]; then
-            echo "ARTIFACT_SUFFIX=${DEVICE_NAME}" >> "$GITHUB_ENV"
+            d="${dirs[0]}"
+            rm -rf "$d/packages"
+            mv "$d"/* "$OUT/"
+            echo "ARTIFACT_SUFFIX=${DEVICE_NAME:-_unknown}" >> "$GITHUB_ENV"
           else
-            echo "::warning::bin/targets 下有 ${#dirs[@]} 个输出目录, 已全部上传"
+            echo "::warning::bin/targets 下有 ${#dirs[@]} 个输出目录, 保留子目录防止重名覆盖"
+            for d in "${dirs[@]}"; do
+              rel="${d#/workdir/openwrt/bin/targets/}"
+              rm -rf "$d/packages"
+              mkdir -p "$OUT/$(dirname "$rel")"
+              mv "$d" "$OUT/$rel"
+            done
             echo "ARTIFACT_SUFFIX=_multi" >> "$GITHUB_ENV"
           fi
+          ls -la "$OUT"
+          echo "FIRMWARE=$OUT" >> "$GITHUB_ENV"
           echo "status=success" >> "$GITHUB_OUTPUT"
 
       - name: Upload firmware directory
@@ -720,11 +709,16 @@ jobs:
             /workdir/openwrt/logs/
             /workdir/openwrt/.config
 
-      # TODO 建议把 @main 钉成 40 位 SHA：gh api repos/GitRML/delete-workflow-runs/commits/main -q .sha
       - name: Delete workflow runs
         if: always()
         continue-on-error: true
-        uses: GitRML/delete-workflow-runs@main
-        with:
-          retain_days: 1
-          keep_minimum_runs: 3
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # 保留最近 3 次，其余超过 1 天的全删
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs?per_page=100" \
+            --jq '.workflow_runs[] | select(.created_at < (now - 86400 | todateiso8601)) | .id' \
+            | tail -n +4 \
+            | while read -r id; do
+                gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/runs/$id" || true
+              done
