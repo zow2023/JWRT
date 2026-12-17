@@ -8,7 +8,7 @@ on:
         required: true
         default: 'v25.12.6'
       clean_cache:
-        description: '删除工具链 / ccache / target 缓存后强制冷编译 (true/false)'
+        description: '删除工具链 / ccache / target 缓存后强制冷编译 (true/false)；冷编译可能超过 6h，建议同时换更大规格的 runner'
         required: false
         default: 'false'
       skip_saving:
@@ -16,7 +16,7 @@ on:
         required: false
         default: 'false'
       cache_epoch:
-        description: '手动更换 target 缓存 key 的 epoch（留空用文件里的默认值）'
+        description: '手动更换 target 缓存 key 的 epoch（留空 = 1）'
         required: false
         default: ''
       cache_build_dir:
@@ -176,6 +176,12 @@ jobs:
             }
             compgen -G "$dest/${pref}.tar.zst-*" >/dev/null || return 1
             return 0
+          }
+
+          # 目录指纹：路径 + 大小排序后取哈希。比只看总字节数可靠，内容变了但总大小碰巧一样也能发现。
+          # 调用方先 cd 到 openwrt 根目录，参数是相对路径（可带通配）。
+          sig_of() {
+            find "$@" -type f -printf '%p %s\n' 2>/dev/null | LC_ALL=C sort | sha256sum | cut -c1-16
           }
 
           # 直接解包，不再先 tar -tf 解一遍做校验（7.2G 的 target 相当于白解压一次）。
@@ -413,6 +419,9 @@ jobs:
           )"
           # .config 只认"非包选择"那部分：增减第三方插件（CONFIG_PACKAGE_* 行）不应该让整个 target 缓存失效，
           # 但目标/内核/libc 一类选项变了必须换 key。只改插件清单时 CONFIG_HASH 不变，target 照常命中。
+          # 取舍说明：这是刻意为之——OpenWrt 的包 stamp 在 build_dir/target-*/<pkg>/ 下，
+          # 新加的包没有 stamp 会被重编，去掉的包不会被装进 image（staging_dir 里残留的产物不用），
+          # 所以 make 自身的依赖判断就能保证正确，不需要用 .config 的包选择去换 cache key。
           CONFIG_HASH="$(grep -vE '^#? ?CONFIG_PACKAGE_' .config | sha256sum | cut -c1-12)"
           KERNEL_CFG_HASH="$(
             find target/linux -name 'config-*' -type f -print0 2>/dev/null \
@@ -477,14 +486,14 @@ jobs:
 
           if restore_one "$DL_TAG" dl "$WORK/dl"; then
             echo "dl 已恢复: $(du -sh "$WORK/dl" 2>/dev/null | cut -f1), 包数 $(ls -1 "$WORK/dl" 2>/dev/null | wc -l)"
-            echo "DL_BYTES_RESTORED=$(du -sb "$WORK/dl" 2>/dev/null | cut -f1)" >> "$GITHUB_ENV"
+            echo "DL_SIG_RESTORED=$(cd "$WORK" && sig_of dl)" >> "$GITHUB_ENV"
           fi
           # clean_cache=true 时 ccache 的 Release 会被删掉，这里就不再恢复了
           if [ "$CLEAN_CACHE" = "true" ]; then
             echo "clean_cache=true: 跳过 ccache 恢复"
           elif restore_one "$CCACHE_TAG" ccache "$WORK/.ccache"; then
             echo "ccache 已恢复: $(du -sh "$WORK/.ccache" 2>/dev/null | cut -f1)"
-            echo "CCACHE_BYTES_RESTORED=$(du -sb "$WORK/.ccache" 2>/dev/null | cut -f1)" >> "$GITHUB_ENV"
+            echo "CCACHE_SIG_RESTORED=$(cd "$WORK" && sig_of .ccache)" >> "$GITHUB_ENV"
           fi
           rm -rf /tmp/aux
           exit 0
@@ -539,7 +548,10 @@ jobs:
             exit 0
           fi
           if [ ! -d build_dir/host ]; then
-            echo "::warning::build_dir/host 未恢复，本轮工具链与宿主工具都可能重编"
+            echo "::warning::归档缺少 build_dir/host，按缓存不完整处理"
+            invalidate_release "$TOOLCHAIN_TAG"
+            rm -rf staging_dir build_dir/host build_dir/hostpkg
+            exit 0
           fi
 
           if grep -qE '\$\(tool[^)]*/stamp-(compile|install)\)' Makefile; then
@@ -595,12 +607,16 @@ jobs:
             rm -rf staging_dir/target-* build_dir/target-* tmp/.build /tmp/tg
             exit 0
           fi
-          if [ ! -d tmp/.build ]; then
-            echo "::warning::target 归档缺少 tmp/.build，增量命中率会下降（不影响正确性）"
+          # tmp/.build 是 prepare-tmpinfo touch 出来的普通文件，不是目录
+          if [ ! -f tmp/.build ]; then
+            echo "::warning::target 归档缺少 tmp/.build（所有 stamp 的前置依赖），按缓存不完整处理"
+            invalidate_release "$BUILD_TAG"
+            rm -rf staging_dir/target-* build_dir/target-* tmp/.build /tmp/tg
+            exit 0
           fi
           echo "BUILD_EXISTS=true" >> "$GITHUB_ENV"
-          # 记下恢复后的总大小：Save target 时一样大就说明这轮什么都没新编，可以跳过重传
-          echo "TARGET_BYTES_RESTORED=$(du -sb staging_dir/target-* build_dir/target-* tmp/.build 2>/dev/null | awk '{s+=$1} END{print s+0}')" >> "$GITHUB_ENV"
+          # 记下恢复后的目录指纹：Save target 时指纹没变就说明这轮什么都没新编，可以跳过重传
+          echo "TARGET_SIG_RESTORED=$(sig_of staging_dir/target-* build_dir/target-* tmp/.build)" >> "$GITHUB_ENV"
           du -sh staging_dir/target-* build_dir/target-* 2>/dev/null | head -8
           touch_release "$BUILD_TAG"
           rm -rf /tmp/tg
@@ -608,8 +624,11 @@ jobs:
 
       # 全新 clone 的源码 mtime 为当前时间，比恢复出的 .o 更新，会导致增量失效；统一压到旧时间戳。
       # 正确性由 BUILD_TAG 保证：tag 相同即源码内容相同。没有恢复出 target 树时做了也是白做。
+      # 必须每次都做，不只是恢复缓存的那一轮：OpenWrt 的 STAMP_PREPARED 文件名里带
+      # find_md5(${CURDIR})，该 hash 含源码 mtime（%p%T@）。如果只在恢复时归一化，
+      # 全量那轮建出来的 stamp hash 和归一化后的对不上，下一轮会把所有包再重编一遍。
       - name: Normalize source mtimes for incremental build
-        if: env.CACHE_BUILD_DIR == 'true' && env.TOOLCHAIN_EXISTS == 'true' && env.BUILD_EXISTS == 'true'
+        if: env.CACHE_BUILD_DIR == 'true'
         working-directory: /workdir/openwrt
         run: |
           set -e
@@ -665,11 +684,19 @@ jobs:
           ccache -p | grep -Ei 'cache_dir|max_size|compiler_check|hash_dir|base_dir|sloppiness|compression' || true
           ccache -z
           export FORCE_UNSAFE_CONFIGURE=1
-          make -j"$(nproc)" || make -j1 V=s || {
-            echo "::error::编译失败"
-            date +"fail %T"
-            exit 1
-          }
+          START_TS="$(date +%s)"
+          if ! make -j"$(nproc)"; then
+            ELAPSED=$(( $(date +%s) - START_TS ))
+            # 只有时间还够（step 上限 6h）才按老习惯用 -j1 串行重试一遍，否则直接失败省得白白耗到超时
+            if [ "$ELAPSED" -lt 14400 ]; then
+              echo "并行编译失败（已用 ${ELAPSED}s），改用 -j1 V=s 重试"
+              make -j1 V=s || { echo "::error::编译失败"; date +"fail %T"; exit 1; }
+            else
+              echo "::error::编译失败且已用 ${ELAPSED}s，不再串行重试"
+              date +"fail %T"
+              exit 1
+            fi
+          fi
           echo "status=success" >> "$GITHUB_OUTPUT"
           date +"end %T"
           # 三种写法都试一遍：多设备配置的 DEVICE_*=y、单 profile 的 TARGET_PROFILE、最后兜底看产物文件名
@@ -732,15 +759,15 @@ jobs:
             exit 0
           fi
           COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
-          # 与恢复时的目录大小比一下：一模一样说明这一轮什么都没新增，不用再传一遍
-          DL_BYTES="$(du -sb dl 2>/dev/null | cut -f1)"
-          CC_BYTES="$(du -sb .ccache 2>/dev/null | cut -f1)"
+          # 与恢复时的目录指纹比一下：一模一样说明这一轮什么都没新增，不用再传一遍
+          DL_SIG="$(sig_of dl)"
+          CC_SIG="$(sig_of .ccache)"
           SKIP_DL=false
           SKIP_CC=false
-          if [ -n "${DL_BYTES_RESTORED:-}" ] && [ -n "${DL_BYTES:-}" ] && [ "$DL_BYTES" = "$DL_BYTES_RESTORED" ]; then SKIP_DL=true; fi
-          if [ -n "${CCACHE_BYTES_RESTORED:-}" ] && [ -n "${CC_BYTES:-}" ] && [ "$CC_BYTES" = "$CCACHE_BYTES_RESTORED" ]; then SKIP_CC=true; fi
-          echo "dl bytes=${DL_BYTES:-none} restored=${DL_BYTES_RESTORED:-none} skip=${SKIP_DL}"
-          echo "ccache bytes=${CC_BYTES:-none} restored=${CCACHE_BYTES_RESTORED:-none} skip=${SKIP_CC}"
+          if [ -n "${DL_SIG_RESTORED:-}" ] && [ "$DL_SIG" = "$DL_SIG_RESTORED" ]; then SKIP_DL=true; fi
+          if [ -n "${CCACHE_SIG_RESTORED:-}" ] && [ "$CC_SIG" = "$CCACHE_SIG_RESTORED" ]; then SKIP_CC=true; fi
+          echo "dl sig=${DL_SIG:-none} restored=${DL_SIG_RESTORED:-none} skip=${SKIP_DL}"
+          echo "ccache sig=${CC_SIG:-none} restored=${CCACHE_SIG_RESTORED:-none} skip=${SKIP_CC}"
           if [ "$SKIP_DL" = true ] && [ "$SKIP_CC" = true ]; then
             echo "dl / ccache 与恢复时一致，跳过重传"
             exit 0
@@ -813,14 +840,15 @@ jobs:
                       build_dir/host build_dir/hostpkg)
           TPATHS=()
           for p in "${CANDIDATES[@]}"; do [ -e "$p" ] && TPATHS+=("$p"); done
-          if [ ! -d staging_dir/host ] || ! compgen -G 'staging_dir/toolchain-*' >/dev/null; then
-            echo "::error::缺少 staging_dir/host 或 staging_dir/toolchain-*，本轮不回写工具链缓存"
+          if [ ! -d staging_dir/host ] || [ ! -d build_dir/host ] || ! compgen -G 'staging_dir/toolchain-*' >/dev/null; then
+            echo "::error::缺少 staging_dir/host、build_dir/host 或 staging_dir/toolchain-*，本轮不回写工具链缓存"
             rm -rf /tmp/cacheout
             exit 1
           fi
           pack toolchain "${TPATHS[@]}"
           if [ ! -f /tmp/cacheout/toolchain.contents ] || \
              ! grep -Eq '^staging_dir/host/?$' /tmp/cacheout/toolchain.contents || \
+             ! grep -Eq '^build_dir/host/?' /tmp/cacheout/toolchain.contents || \
              ! grep -Eq '^staging_dir/toolchain-[^/]+/?' /tmp/cacheout/toolchain.contents; then
             echo "::error::工具链归档内容不全（很可能是磁盘不足），本轮不回写缓存"
             rm -rf /tmp/cacheout
@@ -851,14 +879,14 @@ jobs:
           fi
           shopt -s nullglob
           CAND=(staging_dir/target-* build_dir/target-* tmp/.build)
-          # 恢复过且目录大小和恢复时完全一样：这一轮只走了 image 生成，没新编任何包，不必再传 7G
-          if [ -n "${TARGET_BYTES_RESTORED:-}" ]; then
-            CUR_BYTES="$(du -sb "${CAND[@]}" 2>/dev/null | awk '{s+=$1} END{print s+0}')"
-            if [ "$CUR_BYTES" = "$TARGET_BYTES_RESTORED" ]; then
-              echo "target 与恢复时完全一致（${CUR_BYTES} bytes），跳过重传"
+          # 恢复过且目录指纹和恢复时完全一样：这一轮只走了 image 生成，没新编任何包，不必再传 7G
+          if [ -n "${TARGET_SIG_RESTORED:-}" ]; then
+            CUR_SIG="$(sig_of "${CAND[@]}")"
+            if [ "$CUR_SIG" = "$TARGET_SIG_RESTORED" ]; then
+              echo "target 与恢复时完全一致（sig=${CUR_SIG}），跳过重传"
               exit 0
             fi
-            echo "target 有变化: ${TARGET_BYTES_RESTORED} -> ${CUR_BYTES}"
+            echo "target 有变化: ${TARGET_SIG_RESTORED} -> ${CUR_SIG}"
           fi
           TP=()
           for p in "${CAND[@]}"; do [ -e "$p" ] && TP+=("$p"); done
@@ -951,11 +979,3 @@ jobs:
           path: |
             /workdir/openwrt/logs/
             /workdir/openwrt/.config
-
-      - name: Delete workflow runs
-        if: always()
-        continue-on-error: true
-        uses: Mattraks/delete-workflow-runs@93cc6b310f2e1f16ade2cf51be59f08a95475721
-        with:
-          retain_days: 1
-          keep_minimum_runs: 1
