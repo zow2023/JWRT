@@ -878,28 +878,28 @@ jobs:
           cd /workdir/openwrt
           rm -rf /tmp/cacheout
 
+      # 只保留本轮真正用到的四个缓存 Release；上一轮的 target 缓存（tag 不同）直接删掉
       - name: Cleanup stale cache releases
-        if: always()
+        if: always() && env.SKIP_SAVING != 'true' && steps.compile.outputs.status == 'success'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # GitHub 的默认 shell 是 `bash -e`，这里必须显式 set +e 关掉，
-          # 否则 `cmd; rc=$?` 这种写法会在 cmd 返回非 0 时直接退出整个步骤。
+          # GitHub 的默认 shell 是 `bash -e`，这里必须显式 set +e 关掉。
           set +euo pipefail
           source "$RUNNER_TEMP/cachelib.sh"
-          echo "===== 清理过期缓存 Release（按最后使用时间）====="
+          if [ -z "${TOOLCHAIN_TAG:-}" ] || [ -z "${BUILD_TAG:-}" ] || [ -z "${DL_TAG:-}" ] || [ -z "${CCACHE_TAG:-}" ]; then
+            echo "缓存 key 不完整，跳过清理"
+            exit 0
+          fi
+          echo "===== 清理旧缓存 Release（只留本轮这四个）====="
           for tag in $(gh release list -R "$GITHUB_REPOSITORY" --json tagName --limit 1000 \
                         -q '.[].tagName' | grep -E "^${CACHE_PREFIX}-" || true); do
             case "$tag" in
-              "${TOOLCHAIN_TAG:-__keep__}"|"${BUILD_TAG:-__keep__}"|"${DL_TAG:-__keep__}"|"${CCACHE_TAG:-__keep__}") continue ;;
+              "$TOOLCHAIN_TAG"|"$BUILD_TAG"|"$DL_TAG"|"$CCACHE_TAG") continue ;;
             esac
-            age="$(release_age_days "$tag" || true)"
-            [ -n "$age" ] || continue
-            if [ "$age" -ge "$CACHE_RETENTION_DAYS" ]; then
-              echo "deleting stale cache release (${age}d unused): $tag"
-              gh release delete "$tag" -R "$GITHUB_REPOSITORY" -y --cleanup-tag || true
-            fi
+            echo "deleting old cache release: $tag"
+            gh release delete "$tag" -R "$GITHUB_REPOSITORY" -y --cleanup-tag || true
           done
           echo "===== 清理完毕 ====="
           exit 0
@@ -951,7 +951,7 @@ jobs:
           path: |
             /workdir/openwrt/logs/
             /workdir/openwrt/.config
-            
+
       - name: Delete workflow runs
         if: always()
         continue-on-error: true
