@@ -451,7 +451,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -uo pipefail
+          # GitHub 的默认 shell 是 `bash -e`，这里必须显式 set +e 关掉，
+          # 否则 `cmd; rc=$?` 这种写法会在 cmd 返回非 0 时直接退出整个步骤。
+          set +euo pipefail
           source "$RUNNER_TEMP/cachelib.sh"
           WORK=/workdir/openwrt
           rm -rf /tmp/aux && mkdir -p /tmp/aux
@@ -490,7 +492,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -uo pipefail
+          # GitHub 的默认 shell 是 `bash -e`，这里必须显式 set +e 关掉，
+          # 否则 `cmd; rc=$?` 这种写法会在 cmd 返回非 0 时直接退出整个步骤。
+          set +euo pipefail
           source "$RUNNER_TEMP/cachelib.sh"
           WORK=/workdir/openwrt
           rm -f "$MARKER"
@@ -565,7 +569,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         working-directory: /workdir/openwrt
         run: |
-          set -uo pipefail
+          # GitHub 的默认 shell 是 `bash -e`，这里必须显式 set +e 关掉，
+          # 否则 `cmd; rc=$?` 这种写法会在 cmd 返回非 0 时直接退出整个步骤。
+          set +euo pipefail
           source "$RUNNER_TEMP/cachelib.sh"
           echo "BUILD_EXISTS=false" >> "$GITHUB_ENV"
           heal_empty_release "$BUILD_TAG"
@@ -702,7 +708,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         working-directory: /workdir/openwrt
         run: |
-          set -uo pipefail
+          # GitHub 的默认 shell 是 `bash -e`，这里必须显式 set +e 关掉，
+          # 否则 `cmd; rc=$?` 这种写法会在 cmd 返回非 0 时直接退出整个步骤。
+          set +euo pipefail
           source "$RUNNER_TEMP/cachelib.sh"
           if [ -z "${DL_TAG:-}" ] || [ -z "${CCACHE_TAG:-}" ]; then
             echo "::notice::缓存 key 未生成（前面的步骤失败），本轮不回写 dl / ccache"
@@ -740,7 +748,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         working-directory: /workdir/openwrt
         run: |
-          set -uo pipefail
+          # GitHub 的默认 shell 是 `bash -e`，这里必须显式 set +e 关掉，
+          # 否则 `cmd; rc=$?` 这种写法会在 cmd 返回非 0 时直接退出整个步骤。
+          set +euo pipefail
           source "$RUNNER_TEMP/cachelib.sh"
           if [ -z "${TOOLCHAIN_TAG:-}" ]; then
             echo "::notice::缓存 key 未生成，本轮不回写工具链"
@@ -793,7 +803,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         working-directory: /workdir/openwrt
         run: |
-          set -uo pipefail
+          # GitHub 的默认 shell 是 `bash -e`，这里必须显式 set +e 关掉，
+          # 否则 `cmd; rc=$?` 这种写法会在 cmd 返回非 0 时直接退出整个步骤。
+          set +euo pipefail
           source "$RUNNER_TEMP/cachelib.sh"
           if [ -z "${BUILD_TAG:-}" ]; then
             echo "::notice::缓存 key 未生成，本轮不回写 target"
@@ -825,7 +837,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -uo pipefail
+          # GitHub 的默认 shell 是 `bash -e`，这里必须显式 set +e 关掉，
+          # 否则 `cmd; rc=$?` 这种写法会在 cmd 返回非 0 时直接退出整个步骤。
+          set +euo pipefail
           source "$RUNNER_TEMP/cachelib.sh"
           echo "===== 清理过期缓存 Release（按最后使用时间）====="
           for tag in $(gh release list -R "$GITHUB_REPOSITORY" --json tagName --limit 1000 \
