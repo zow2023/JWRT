@@ -411,9 +411,9 @@ jobs:
             { git rev-parse HEAD:package HEAD:target HEAD:include HEAD:scripts \
                 HEAD:rules.mk HEAD:Makefile HEAD:config; } | sha256sum | cut -c1-12
           )"
-          # .config 进 target key：包选项变了还复用旧构建树，会静默产出用旧选项编的固件。
-          # 代价是每次改配置都丢 target 缓存，换的是确定性。
-          CONFIG_HASH="$(sha256sum .config | cut -c1-12)"
+          # .config 只认"非包选择"那部分：增减第三方插件（CONFIG_PACKAGE_* 行）不应该让整个 target 缓存失效，
+          # 但目标/内核/libc 一类选项变了必须换 key。只改插件清单时 CONFIG_HASH 不变，target 照常命中。
+          CONFIG_HASH="$(grep -vE '^#? ?CONFIG_PACKAGE_' .config | sha256sum | cut -c1-12)"
           KERNEL_CFG_HASH="$(
             find target/linux -name 'config-*' -type f -print0 2>/dev/null \
               | LC_ALL=C sort -z \
@@ -477,12 +477,14 @@ jobs:
 
           if restore_one "$DL_TAG" dl "$WORK/dl"; then
             echo "dl 已恢复: $(du -sh "$WORK/dl" 2>/dev/null | cut -f1), 包数 $(ls -1 "$WORK/dl" 2>/dev/null | wc -l)"
+            echo "DL_BYTES_RESTORED=$(du -sb "$WORK/dl" 2>/dev/null | cut -f1)" >> "$GITHUB_ENV"
           fi
           # clean_cache=true 时 ccache 的 Release 会被删掉，这里就不再恢复了
           if [ "$CLEAN_CACHE" = "true" ]; then
             echo "clean_cache=true: 跳过 ccache 恢复"
           elif restore_one "$CCACHE_TAG" ccache "$WORK/.ccache"; then
             echo "ccache 已恢复: $(du -sh "$WORK/.ccache" 2>/dev/null | cut -f1)"
+            echo "CCACHE_BYTES_RESTORED=$(du -sb "$WORK/.ccache" 2>/dev/null | cut -f1)" >> "$GITHUB_ENV"
           fi
           rm -rf /tmp/aux
           exit 0
@@ -598,6 +600,8 @@ jobs:
             echo "::warning::target 归档缺少 tmp/.build，增量命中率会下降（不影响正确性）"
           fi
           echo "BUILD_EXISTS=true" >> "$GITHUB_ENV"
+          # 记下恢复后的总大小：Save target 时一样大就说明这轮什么都没新编，可以跳过重传
+          echo "TARGET_BYTES_RESTORED=$(du -sb staging_dir/target-* build_dir/target-* tmp/.build 2>/dev/null | awk '{s+=$1} END{print s+0}')" >> "$GITHUB_ENV"
           du -sh staging_dir/target-* build_dir/target-* 2>/dev/null | head -8
           touch_release "$BUILD_TAG"
           rm -rf /tmp/tg
@@ -669,15 +673,27 @@ jobs:
           }
           echo "status=success" >> "$GITHUB_OUTPUT"
           date +"end %T"
-          DEVICE_NAME="$(grep -m1 -E '^CONFIG_TARGET_DEVICE_[A-Za-z0-9_-]+_DEVICE_[A-Za-z0-9_-]+=y[[:space:]]*$' .config 2>/dev/null \
-                      | sed -E 's/^CONFIG_TARGET_DEVICE_[A-Za-z0-9_-]+_DEVICE_([A-Za-z0-9_-]+)=y[[:space:]]*$/\1/' \
-                      || true)"
+          # 三种写法都试一遍：多设备配置的 DEVICE_*=y、单 profile 的 TARGET_PROFILE、最后兜底看产物文件名
+          DEVICE_NAME="$(sed -nE \
+              -e 's/^CONFIG_TARGET_DEVICE_.*_DEVICE_([A-Za-z0-9_.-]+)=y[[:space:]]*$/\1/p' \
+              -e 's/^CONFIG_TARGET_PROFILE="?DEVICE_([A-Za-z0-9_.-]+)"?[[:space:]]*$/\1/p' \
+              .config 2>/dev/null | head -1)"
+          if [ -z "$DEVICE_NAME" ]; then
+            MANIFEST="$(ls bin/targets/*/*/*.manifest 2>/dev/null | head -1 || true)"
+            if [ -n "$MANIFEST" ]; then
+              BOARD="$(sed -nE 's/^CONFIG_TARGET_BOARD="?([^"]+)"?$/\1/p' .config | head -1)"
+              SUBTARGET="$(sed -nE 's/^CONFIG_TARGET_SUBTARGET="?([^"]+)"?$/\1/p' .config | head -1)"
+              DEVICE_NAME="$(basename "$MANIFEST" .manifest)"
+              DEVICE_NAME="${DEVICE_NAME#openwrt-${BOARD}-${SUBTARGET}-}"
+            fi
+          fi
+          echo "DEVICE_NAME 解析结果: ${DEVICE_NAME:-<empty>}"
 
           if [ -n "$DEVICE_NAME" ]; then
             echo "DEVICE_NAME=_${DEVICE_NAME}" >> "$GITHUB_ENV"
             echo "已解析到设备后缀: _${DEVICE_NAME}"
           else
-            echo "::warning::未解析到 DEVICE_NAME（多设备或自定义 profile？），ARTIFACT_SUFFIX 将回落到 _unknown"
+            echo "::warning::未解析到 DEVICE_NAME（多设备或自定义 profile？），ARTIFACT_SUFFIX 将回落到 _unknown；请检查 .config 里的 CONFIG_TARGET_DEVICE_*/CONFIG_TARGET_PROFILE"
           fi
 
           echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> "$GITHUB_ENV"
@@ -717,25 +733,47 @@ jobs:
             exit 0
           fi
           COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+          # 与恢复时的目录大小比一下：一模一样说明这一轮什么都没新增，不用再传一遍
+          DL_BYTES="$(du -sb dl 2>/dev/null | cut -f1)"
+          CC_BYTES="$(du -sb .ccache 2>/dev/null | cut -f1)"
+          SKIP_DL=false
+          SKIP_CC=false
+          if [ -n "${DL_BYTES_RESTORED:-}" ] && [ -n "${DL_BYTES:-}" ] && [ "$DL_BYTES" = "$DL_BYTES_RESTORED" ]; then SKIP_DL=true; fi
+          if [ -n "${CCACHE_BYTES_RESTORED:-}" ] && [ -n "${CC_BYTES:-}" ] && [ "$CC_BYTES" = "$CCACHE_BYTES_RESTORED" ]; then SKIP_CC=true; fi
+          echo "dl bytes=${DL_BYTES:-none} restored=${DL_BYTES_RESTORED:-none} skip=${SKIP_DL}"
+          echo "ccache bytes=${CC_BYTES:-none} restored=${CCACHE_BYTES_RESTORED:-none} skip=${SKIP_CC}"
+          if [ "$SKIP_DL" = true ] && [ "$SKIP_CC" = true ]; then
+            echo "dl / ccache 与恢复时一致，跳过重传"
+            exit 0
+          fi
           rm -rf /tmp/cacheout && mkdir -p /tmp/cacheout
           # 量一次磁盘：ENOSPC 是"建了 Release 却传不上去"的头号原因
           FREE_MB="$(df -Pm /tmp | awk 'NR==2{print $4}')"
           echo "free /tmp = ${FREE_MB}MB"
-          pack dl dl
-          if [ -d .ccache ]; then
+          if [ "$SKIP_DL" = false ]; then pack dl dl; fi
+          if [ "$SKIP_CC" = false ] && [ -d .ccache ]; then
             if [ "${FREE_MB:-0}" -lt 4000 ]; then
               echo "::warning::剩余空间 ${FREE_MB}MB 偏少，跳过 ccache 打包"
             else
               pack ccache .ccache
             fi
           fi
+          if ! compgen -G '/tmp/cacheout/*.tar.zst' >/dev/null; then
+            echo "本轮没有需要上传的分卷"
+            rm -rf /tmp/cacheout
+            exit 0
+          fi
           split_archives /tmp/cacheout
           cd /tmp/cacheout
           FAIL=0
-          publish_prefix "$DL_TAG" dl "OpenWrt dl cache (W6-OFFICIAL)" \
-            "tag=${DL_TAG} scope=${CACHE_SCOPE} commit=${COMMIT} date=$(date -u +%FT%TZ)" || FAIL=1
-          publish_prefix "$CCACHE_TAG" ccache "OpenWrt ccache (W6-OFFICIAL)" \
-            "tag=${CCACHE_TAG} commit=${COMMIT} date=$(date -u +%FT%TZ)" || FAIL=1
+          if [ "$SKIP_DL" = false ]; then
+            publish_prefix "$DL_TAG" dl "OpenWrt dl cache (W6-OFFICIAL)" \
+              "tag=${DL_TAG} scope=${CACHE_SCOPE} commit=${COMMIT} date=$(date -u +%FT%TZ)" || FAIL=1
+          fi
+          if [ "$SKIP_CC" = false ]; then
+            publish_prefix "$CCACHE_TAG" ccache "OpenWrt ccache (W6-OFFICIAL)" \
+              "tag=${CCACHE_TAG} commit=${COMMIT} date=$(date -u +%FT%TZ)" || FAIL=1
+          fi
           cd /workdir/openwrt
           rm -rf /tmp/cacheout
           [ "$FAIL" = "0" ] || echo "::warning::部分缓存上传失败，已有资产保留，下一轮会补传"
@@ -797,6 +835,7 @@ jobs:
           rm -rf /tmp/cacheout
 
       - name: Save target build (Release)
+        # 恢复过（BUILD_EXISTS=true）且这一轮没有新编东西时才跳过重传，判断放在下面用目录大小比
         if: steps.compile.outputs.status == 'success' && env.CACHE_BUILD_DIR == 'true' && env.SKIP_SAVING != 'true'
         continue-on-error: true
         env:
@@ -813,6 +852,15 @@ jobs:
           fi
           shopt -s nullglob
           CAND=(staging_dir/target-* build_dir/target-* tmp/.build)
+          # 恢复过且目录大小和恢复时完全一样：这一轮只走了 image 生成，没新编任何包，不必再传 7G
+          if [ -n "${TARGET_BYTES_RESTORED:-}" ]; then
+            CUR_BYTES="$(du -sb "${CAND[@]}" 2>/dev/null | awk '{s+=$1} END{print s+0}')"
+            if [ "$CUR_BYTES" = "$TARGET_BYTES_RESTORED" ]; then
+              echo "target 与恢复时完全一致（${CUR_BYTES} bytes），跳过重传"
+              exit 0
+            fi
+            echo "target 有变化: ${TARGET_BYTES_RESTORED} -> ${CUR_BYTES}"
+          fi
           TP=()
           for p in "${CAND[@]}"; do [ -e "$p" ] && TP+=("$p"); done
           if [ ${#TP[@]} -eq 0 ]; then echo "::notice::无可缓存的 target 目录"; exit 0; fi
