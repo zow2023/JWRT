@@ -178,10 +178,10 @@ jobs:
             return 0
           }
 
-          # 先看目录清单再落盘；清单写到 $2/contents。返回 0=成功 1=归档损坏 2=解包失败
+          # 直接解包，不再先 tar -tf 解一遍做校验（7.2G 的 target 相当于白解压一次）。
+          # 归档是否完整看 tar 的退出码，需要的目录是否存在由调用方解包后在磁盘上检查。
           unpack_prefix() {
             local pref="$1" dir="$2" dest="$3"
-            cat "$dir/${pref}.tar.zst-"* | tar -I zstd -tf - > "$dir/contents" 2>/dev/null || return 1
             cat "$dir/${pref}.tar.zst-"* | tar -I zstd -xf - -C "$dest" || return 2
             return 0
           }
@@ -522,9 +522,8 @@ jobs:
             rm -rf "$WORK/staging_dir" "$WORK/build_dir/host" "$WORK/build_dir/hostpkg" "$WORK/tmp/.build"
             exit 0
           fi
-          # 先看目录清单，避免把残缺缓存解压进工作树
-          if ! grep -Eq '^staging_dir/host/?$' /tmp/tc/contents || \
-             ! grep -Eq '^staging_dir/toolchain-[^/]+/?' /tmp/tc/contents; then
+          # 解包后确认该有的目录都在，避免把残缺缓存当命中
+          if [ ! -d "$WORK/staging_dir/host" ] || ! compgen -G "$WORK/staging_dir/toolchain-*" >/dev/null; then
             echo "::warning::归档缺少 staging_dir/host 或 staging_dir/toolchain-*"
             invalidate_release "$TOOLCHAIN_TAG"
             rm -rf "$WORK/staging_dir" "$WORK/build_dir/host" "$WORK/build_dir/hostpkg" "$WORK/tmp/.build"
@@ -590,13 +589,13 @@ jobs:
             rm -rf staging_dir/target-* build_dir/target-* tmp/.build /tmp/tg
             exit 0
           fi
-          if ! grep -Eq '^staging_dir/target-[^/]+/?' /tmp/tg/contents; then
+          if ! compgen -G 'staging_dir/target-*' >/dev/null; then
             echo "::warning::target 归档缺少 staging_dir/target-*，删除该缓存并重建"
             invalidate_release "$BUILD_TAG"
             rm -rf staging_dir/target-* build_dir/target-* tmp/.build /tmp/tg
             exit 0
           fi
-          if ! grep -Eq '^tmp/\.build/?' /tmp/tg/contents; then
+          if [ ! -d tmp/.build ]; then
             echo "::warning::target 归档缺少 tmp/.build，增量命中率会下降（不影响正确性）"
           fi
           echo "BUILD_EXISTS=true" >> "$GITHUB_ENV"
@@ -952,3 +951,11 @@ jobs:
           path: |
             /workdir/openwrt/logs/
             /workdir/openwrt/.config
+            
+      - name: Delete workflow runs
+        if: always()
+        continue-on-error: true
+        uses: Mattraks/delete-workflow-runs@93cc6b310f2e1f16ade2cf51be59f08a95475721
+        with:
+          retain_days: 1
+          keep_minimum_runs: 1
