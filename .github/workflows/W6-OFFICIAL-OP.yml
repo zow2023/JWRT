@@ -684,6 +684,169 @@ jobs:
           ccache -p | grep -Ei 'cache_dir|max_size|compiler_check|hash_dir|base_dir|sloppiness|compression' || true
           ccache -z
           export FORCE_UNSAFE_CONFIGURE=1
+          
+          # ===== OpenWrt 子 make 任务耗时追踪 =====
+          TRACK_FILE="/workdir/openwrt/build-task-timings.txt"
+          TRACK_STOP="/tmp/openwrt-tracker-stop"
+          rm -f "$TRACK_STOP" "$TRACK_FILE"
+
+          cat > /tmp/openwrt-make-tracker.py <<'PY'
+          import os
+          import time
+          import shlex
+          from datetime import datetime, timezone
+
+          STOP = "/tmp/openwrt-tracker-stop"
+          OUTPUT = "/workdir/openwrt/build-task-timings.txt"
+          INTERVAL = 0.25
+
+          active = {}
+          finished = []
+
+          def timestamp():
+              return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+          def scan():
+              found = {}
+
+              try:
+                  pids = os.listdir("/proc")
+              except OSError:
+                  return found
+
+              for pid in pids:
+                  if not pid.isdigit():
+                      continue
+
+                  try:
+                      with open(f"/proc/{pid}/cmdline", "rb") as f:
+                          raw = f.read()
+
+                      args = [
+                          x.decode(errors="replace")
+                          for x in raw.split(b"\0") if x
+                      ]
+
+                      if not args:
+                          continue
+
+                      executable = os.path.basename(args[0])
+                      if executable not in ("make", "gmake"):
+                          continue
+
+                      if "-C" not in args:
+                          continue
+
+                      idx = args.index("-C")
+                      if idx + 1 >= len(args):
+                          continue
+
+                      directory = args[idx + 1]
+                      target = next(
+                          (x for x in args if x in (
+                              "compile", "host-compile", "install"
+                          )),
+                          None
+                      )
+
+                      if not target:
+                          continue
+
+                      # 只统计 OpenWrt 源码树中的任务
+                      if not any(x in directory for x in (
+                          "/package/", "/feeds/", "/target/",
+                          "/toolchain/"
+                      )):
+                          continue
+
+                      with open(f"/proc/{pid}/stat") as f:
+                          stat = f.read()
+
+                      fields = stat[stat.rfind(")") + 2:].split()
+                      process_start = fields[19]
+
+                      key = (pid, process_start)
+                      found[key] = (
+                          f"{directory} {target}"
+                      )
+
+                  except (OSError, IndexError, ValueError):
+                      continue
+
+              return found
+
+          with open(OUTPUT, "w", buffering=1) as out:
+              out.write(
+                  "状态\t耗时秒\t开始UTC\t结束UTC\tPID\t任务\n"
+              )
+
+              while not os.path.exists(STOP):
+                  current = scan()
+                  now_mono = time.monotonic()
+                  now_wall = timestamp()
+
+                  for key, task in current.items():
+                      if key not in active:
+                          active[key] = {
+                              "task": task,
+                              "start": now_mono,
+                              "start_wall": now_wall
+                          }
+
+                  for key in list(active):
+                      if key not in current:
+                          item = active.pop(key)
+                          elapsed = now_mono - item["start"]
+
+                          finished.append((
+                              elapsed, key, item, now_wall, "已结束"
+                          ))
+
+                  time.sleep(INTERVAL)
+
+              # 结束时仍然存在的任务单独标记
+              now_mono = time.monotonic()
+              now_wall = timestamp()
+
+              for key, item in active.items():
+                  elapsed = now_mono - item["start"]
+                  finished.append((
+                      elapsed, key, item, now_wall, "结束时仍运行"
+                  ))
+
+              for elapsed, key, item, end, status in sorted(
+                  finished, reverse=True, key=lambda x: x[0]
+              ):
+                  pid = key[0]
+                  out.write(
+                      f"{status}\t{elapsed:.1f}\t"
+                      f"{item['start_wall']}\t{end}\t"
+                      f"{pid}\t{item['task']}\n"
+                  )
+
+          print("任务追踪结束，统计文件：", OUTPUT)
+          PY
+
+          python3 -u /tmp/openwrt-make-tracker.py \
+            > /tmp/openwrt-tracker.log 2>&1 &
+          TRACK_PID=$!
+
+          stop_tracker() {
+            if [ -n "${TRACK_PID:-}" ]; then
+              touch "$TRACK_STOP"
+              wait "$TRACK_PID" || true
+              TRACK_PID=""
+              echo "===== 子 make 任务耗时 TOP 30 ====="
+              if [ -f "$TRACK_FILE" ]; then
+                head -31 "$TRACK_FILE"
+              fi
+            fi
+          }
+
+          # 编译失败退出时也自动停止追踪
+          trap stop_tracker EXIT
+          # ===== 追踪器启动完毕 =====
+          
           START_TS="$(date +%s)"
           if ! make -j"$(nproc)"; then
             ELAPSED=$(( $(date +%s) - START_TS ))
@@ -697,6 +860,10 @@ jobs:
               exit 1
             fi
           fi
+          # 编译结束，停止追踪并输出统计
+          stop_tracker
+          trap - EXIT
+          
           echo "status=success" >> "$GITHUB_OUTPUT"
           date +"end %T"
           # 三种写法都试一遍：多设备配置的 DEVICE_*=y、单 profile 的 TARGET_PROFILE、最后兜底看产物文件名
@@ -723,6 +890,15 @@ jobs:
           fi
 
           echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> "$GITHUB_ENV"
+
+      - name: Upload build timing report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-build-timing
+          path: /workdir/openwrt/build-task-timings.txt
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: ccache diagnostics
         if: always()
