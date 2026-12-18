@@ -351,7 +351,8 @@ jobs:
         run: |
           set -e
           rm -rf feeds/packages/lang/rust
-          git clone -q --depth 1 https://github.com/sbwml/packages_lang_rust.git feeds/packages/lang/rust
+          git clone -q https://github.com/sbwml/packages_lang_rust.git feeds/packages/lang/rust
+          git -C feeds/packages/lang/rust checkout -q ecc87835376d16ffdee37d1fc674189667f04c56
           echo "rust feed HEAD: $(git -C feeds/packages/lang/rust rev-parse HEAD)"
           ./scripts/feeds install -f rust
 
