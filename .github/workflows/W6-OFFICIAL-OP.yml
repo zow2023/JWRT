@@ -892,15 +892,6 @@ jobs:
 
           echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> "$GITHUB_ENV"
 
-      - name: Upload build timing report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: openwrt-build-timing
-          path: /workdir/openwrt/build-task-timings.txt
-          if-no-files-found: warn
-          retention-days: 7
-
       - name: ccache diagnostics
         if: always()
         working-directory: /workdir/openwrt
