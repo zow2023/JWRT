@@ -2,12 +2,13 @@ name: E8450-OFFICIAL-OP
 
 on:
   repository_dispatch:
+    types: [build]
   workflow_dispatch:
     inputs:
       branch:
         description: "OpenWrt Branch"
         required: true
-        default: 'v25.12.4'
+        default: 'v25.12.7'
       clean_cache:
         description: "Clean build cache (delete cache release, skip restore/save)"
         required: false
@@ -20,11 +21,11 @@ on:
 # 取消重复排队的旧任务，避免并发冲突与资源浪费（缓存写入是共享的，固定 group 全局串行）
 concurrency:
   group: ${{ github.workflow }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   REPO_URL: https://github.com/openwrt/openwrt
-  REPO_BRANCH: ${{ github.event.inputs.branch || 'v25.12.4' }}
+  REPO_BRANCH: ${{ github.event.inputs.branch || 'v25.12.7' }}
   FEEDS_CONF: E8450/feeds.conf.default
   CONFIG_FILE: E8450/25126official.config
   DIY_P1_SH: E8450/diy-part-1.sh
@@ -62,7 +63,7 @@ jobs:
             asciidoc autoconf automake autopoint binutils build-essential bzip2 \
             clang device-tree-compiler dwarves flex gawk gcc-multilib gettext git \
             libglib2.0-dev libncurses5-dev libssl-dev libtool libz-dev jq ccache ninja-build \
-            libc6-dev-i386 llvm msmtp npm p7zip p7zip-full patch python3-dev \
+            libc6-dev-i386 llvm msmtp npm p7zip p7zip-full patch python3-dev pigz \
             python3-pyelftools qemu-utils subversion texinfo tzdata uglifyjs \
             unzip upx xmlto zlib1g-dev mergerfs rename
           sudo npm install -g pnpm
@@ -103,7 +104,7 @@ jobs:
             for t in "$CACHE_TAG" "${CACHE_PREFIX}-dl"; do
               gh release delete "$t" -R "$GITHUB_REPOSITORY" -y --cleanup-tag || true
             done
-            gh release list -R "$GITHUB_REPOSITORY" --json tagName -q '.[].tagName' 2>/dev/null \
+            gh release list -R "$GITHUB_REPOSITORY" -L 100 --json tagName -q '.[].tagName' 2>/dev/null \
               | grep "^${CACHE_PREFIX}-target-" | while read -r t; do
                   gh release delete "$t" -R "$GITHUB_REPOSITORY" -y --cleanup-tag || true
                 done
@@ -344,10 +345,11 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMPILE_OK: ${{ steps.compile.outputs.status == 'success' && 'success' || 'failure' }}
         run: |
           set -uo pipefail
           cd /workdir/openwrt
-
+          
           if [ "${{ github.event.inputs.clean_cache }}" = "true" ]; then
             echo "clean_cache=true: skip saving"; exit 0
           fi
@@ -355,13 +357,39 @@ jobs:
             echo "skip_saving=true: skip saving"; exit 0
           fi
 
+          
           CACHE_TAG="${CACHE_TAG:-${CACHE_PREFIX}-$(git rev-parse --short HEAD)}"
           DL_TAG="${CACHE_PREFIX}-dl"
           TARGET_TAG="${TARGET_TAG:-}"
-          COMPILE_OK="${{ steps.compile.outputs.status }}"
-          echo "Saving cache: CACHE_TAG=${CACHE_TAG} TARGET_TAG=${TARGET_TAG} compile=${COMPILE_OK}"
-
-          # 把文件按 1900M 分卷上传到 release: tag 存在则 --clobber 覆盖同名资产并删掉旧的多余分卷，不存在则新建
+          
+          THREADS=$(nproc 2>/dev/null || echo 4)
+          UPLOAD_JOBS=4
+          
+          step_ts() { date -u +%FT%TZ; }
+          
+          echo "Saving cache: CACHE_TAG=${CACHE_TAG} TARGET_TAG=${TARGET_TAG} compile=${COMPILE_OK} start=$(step_ts)"
+          
+          # 多线程快速压缩: 有 pigz 用 pigz(多线程), 否则回退 gzip -1(最快档)
+          # 输出仍是标准 gzip 格式 .tar.gz, 恢复端解压无需任何改动
+          fast_gzip() {
+            if command -v pigz >/dev/null 2>&1; then
+              pigz -p "$THREADS"
+            else
+              gzip -1
+            fi
+          }
+          
+          # 打包函数: tar -> fast_gzip -> 输出文件, 并打印耗时/大小
+          pack_gz() { # pack_gz <输出文件> <tar参数...>
+            out="$1"; shift
+            t0=$(date +%s)
+            tar -cf - "$@" | fast_gzip > "$out"
+            rc=$?
+            t1=$(date +%s)
+            echo "$out: $(du -h "$out" | cut -f1) (packed in $((t1-t0))s, rc=$rc) at $(step_ts)"
+          }
+          
+          # 把文件按 1900M 分卷上传到 release: tag 存在则 --clobber 覆盖同名资产并删掉旧的多余分卷, 不存在则新建
           # 用法: push_assets <tag> <title> <file>...
           push_assets() {
             tag="$1"; title="$2"; shift 2
@@ -373,76 +401,101 @@ jobs:
               rm -f "$f"
             done
             if [ -z "$(ls -A "$d")" ]; then
-              echo "nothing to upload for ${tag}"; rm -rf "$d"; return 0
+              echo "nothing to upload for ${tag}"
+              rm -rf "$d"
+              return 0
             fi
+          
+            echo "uploading $(ls "$d" | wc -l) part(s) -> ${tag} at $(step_ts)"
             ok=0
             if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              old=$(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' 2>/dev/null | tr '\n' ' ' || true)
-              newfull=$(ls "$d" | tr '\n' ' ')
-              newpref=$(ls "$d" | sed -E 's/-[0-9]{3}$//' | sort -u | tr '\n' ' ')
+              # 覆盖前先记录旧资产列表(用于清理孤儿分卷)
+              mapfile -t old_assets < <(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' 2>/dev/null || true)
+              # 本轮新分卷的前缀集合
+              mapfile -t new_prefs < <(ls "$d" | sed -E 's/-[0-9]{3}$//' | sort -u)
+          
               n=1
               while [ $n -le 3 ]; do
-                if gh release upload "$tag" -R "$GITHUB_REPOSITORY" --clobber "$d"/*; then ok=1; break; fi
+                # 并行上传, 整批作为一次重试单位
+                if printf '%s\n' "$d"/* | xargs -P "$UPLOAD_JOBS" -I{} \
+                     gh release upload "$tag" -R "$GITHUB_REPOSITORY" --clobber {}; then
+                  ok=1; break
+                fi
                 echo "upload attempt $n failed for ${tag}"; n=$((n+1)); sleep 10
               done
+          
               if [ $ok = 1 ]; then
-                for a in $old; do
-                  ap=$(echo "$a" | sed -E 's/-[0-9]{3}$//')
-                  case " ${newfull} " in
-                    *" ${a} "*) ;;  # 新上传里还有同名卷, 保留
-                    *)
-                      case " ${newpref} " in
-                        *" ${ap} "*) gh release delete-asset "$tag" "$a" -R "$GITHUB_REPOSITORY" -y || true ;;
-                      esac ;;
-                  esac
+                # 删除旧 Release 中"本轮不再存在"的孤儿分卷: 同前缀但不在新分卷里
+                for a in "${old_assets[@]}"; do
+                  [ -n "$a" ] || continue
+                  ap=$(printf '%s' "$a" | sed -E 's/-[0-9]{3}$//')
+                  if [ -e "$d/$a" ]; then
+                    continue # 新上传里还有同名卷, 保留
+                  fi
+                  for p in "${new_prefs[@]}"; do
+                    if [ "$ap" = "$p" ]; then
+                      echo "deleting stale part: $a"
+                      gh release delete-asset "$tag" "$a" -R "$GITHUB_REPOSITORY" -y || true
+                      break
+                    fi
+                  done
                 done
               fi
             else
               n=1
               while [ $n -le 3 ]; do
                 if gh release create "$tag" -R "$GITHUB_REPOSITORY" \
-                     --title "$title" --notes "date=$(date -u +%FT%TZ)" "$d"/*; then ok=1; break; fi
+                     --title "$title" --notes "date=$(date -u +%FT%TZ)" "$d"/*; then
+                  ok=1; break
+                fi
                 echo "create attempt $n failed for ${tag}"; n=$((n+1)); sleep 10
               done
             fi
             rm -rf "$d"
-            if [ $ok = 1 ]; then echo "uploaded cache assets -> ${tag}"; else echo "WARNING: failed to upload cache assets for ${tag}"; fi
+            if [ $ok = 1 ]; then
+              echo "uploaded cache assets -> ${tag} done=$(step_ts)"
+            else
+              echo "WARNING: failed to upload cache assets for ${tag}"
+            fi
             return 0
           }
-
+          
           rm -rf /tmp/cacheout && mkdir -p /tmp/cacheout
-
+          
           # 1) toolchain 仅在未命中且编译成功时重传（只含 host + tool*，不含 hostpkg）；ccache 每轮都回写（编译失败也回写）
           if [ "${TC_HIT:-0}" != "1" ] && [ "$COMPILE_OK" = "success" ]; then
             if compgen -G "staging_dir/tool*" > /dev/null; then
               ( cd staging_dir && ls -d host tool* 2>/dev/null ) > /tmp/tc_list
-              tar czf /tmp/cacheout/toolchain.tar.gz -C staging_dir -T /tmp/tc_list
-              echo "toolchain archive: $(du -h /tmp/cacheout/toolchain.tar.gz | cut -f1)"
+              echo "packing toolchain... $(step_ts)"
+              pack_gz /tmp/cacheout/toolchain.tar.gz -C staging_dir -T /tmp/tc_list
             fi
           fi
+          
           if [ -d .ccache ]; then
             echo "ccache dir size: $(du -sh .ccache 2>/dev/null | cut -f1)"
-            tar czf /tmp/cacheout/ccache_topdir.tar.gz -C . .ccache
-            echo "ccache_topdir archive: $(du -h /tmp/cacheout/ccache_topdir.tar.gz | cut -f1)"
+            echo "packing ccache... $(step_ts)"
+            pack_gz /tmp/cacheout/ccache_topdir.tar.gz -C . .ccache
           fi
+          
           if ls /tmp/cacheout/* >/dev/null 2>&1; then
             push_assets "$CACHE_TAG" "OpenWrt build cache (E8450)" /tmp/cacheout/*
           else
             echo "no toolchain/ccache archive to upload (TC_HIT=${TC_HIT:-0}, compile=${COMPILE_OK})"
           fi
-
+          
           # 2) dl 有变化才回写
+          # 注意: 指纹算法与恢复步骤保持一致, 勿改动
           if [ -d dl ]; then
             DL_FP=$(find dl -type f -printf '%p\t%s\n' 2>/dev/null | sort | sha256sum | cut -c1-32)
             if [ "$DL_FP" != "${DL_TREE_FP:-}" ]; then
-              tar czf /tmp/cacheout/dl.tar.gz -C /workdir/openwrt dl
-              echo "dl archive: $(du -h /tmp/cacheout/dl.tar.gz | cut -f1)"
+              echo "packing dl... $(step_ts)"
+              pack_gz /tmp/cacheout/dl.tar.gz -C /workdir/openwrt dl
               push_assets "$DL_TAG" "OpenWrt build cache dl (E8450)" /tmp/cacheout/dl.tar.gz
             else
               echo "dl: unchanged, skip upload"
             fi
           fi
-
+          
           # 3) target 构建树: 编译成功且与恢复时相比有变化才回写（失败时保留上一份好缓存）
           if [ "$COMPILE_OK" = "success" ] && [ -n "${TARGET_TAG:-}" ]; then
             CUR_FP=""
@@ -454,27 +507,29 @@ jobs:
             else
               ( ls -d build_dir/host* build_dir/target-* staging_dir/target-* staging_dir/hostpkg tmp 2>/dev/null ) > /tmp/target_list
               if [ -s /tmp/target_list ]; then
-                tar czf /tmp/cacheout/target.tar.gz -C /workdir/openwrt -T /tmp/target_list
-                echo "target archive: $(du -h /tmp/cacheout/target.tar.gz | cut -f1)"
+                echo "packing target tree... $(step_ts)"
+                pack_gz /tmp/cacheout/target.tar.gz -C /workdir/openwrt -T /tmp/target_list
                 push_assets "$TARGET_TAG" "OpenWrt build cache target tree (E8450)" /tmp/cacheout/target.tar.gz
               fi
             fi
           else
             echo "target build tree: skip save (compile=${COMPILE_OK})"
           fi
+          
           rm -rf /tmp/cacheout
-
+          
           # --- 清理 7 天未被复用的旧缓存 Release (保留 7 天窗口以支持 branch 切换共存) ---
-          # 注意: 跳过本轮正在使用的三个缓存 tag，避免误删仍命中的 toolchain/dl/target 缓存
+          # 注意: 跳过本轮正在使用的三个缓存 tag, 避免误删仍命中的 toolchain/dl/target 缓存
           echo "===== 清理旧缓存 Release ====="
-          gh release list -R "$GITHUB_REPOSITORY" --json tagName,createdAt \
+          gh release list -R "$GITHUB_REPOSITORY" -L 100 --json tagName,createdAt \
             | jq -r --arg p "${CACHE_PREFIX}-" \
-                '.[] | select(.tagName | startswith($p)) | [.createdAt, .tagName] | @tsv' \
+              '.[] | select(.tagName | startswith($p)) | [.createdAt, .tagName] | @tsv' \
             | while IFS=$'\t' read -r created old_tag; do
                 case "$old_tag" in
                   "${CACHE_TAG:-}"|"${DL_TAG:-}"|"${TARGET_TAG:-}")
                     echo "skip in-use cache release: $old_tag"
-                    continue ;;
+                    continue
+                    ;;
                 esac
                 age=$(( ( $(date +%s) - $(date -d "$created" +%s) ) / 86400 ))
                 if [ "$age" -ge 7 ]; then
@@ -482,7 +537,8 @@ jobs:
                   gh release delete "$old_tag" -R "$GITHUB_REPOSITORY" -y --cleanup-tag || true
                 fi
               done
-          echo "===== 清理完毕 ====="
+          echo "===== 清理完毕 $(step_ts) ====="
+
 
       # 12. 整理固件产物
       - name: Organize files
