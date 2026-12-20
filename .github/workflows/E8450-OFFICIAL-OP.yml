@@ -179,6 +179,9 @@ jobs:
           cd /workdir/openwrt
           rm -rf feeds/packages/lang/rust
           git clone --depth 1 https://github.com/sbwml/packages_lang_rust.git feeds/packages/lang/rust
+          git -C feeds/packages/lang/rust checkout -q ecc87835376d16ffdee37d1fc674189667f04c56
+          rm -rf feeds/packages/lang/rust/.git
+          echo "rust feed HEAD: $(git -C feeds/packages/lang/rust rev-parse HEAD)"
           ./scripts/feeds install -f rust
 
       # 8. 加载 E8450 配置文件 (.config & diy-part-2.sh)
