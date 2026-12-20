@@ -113,33 +113,41 @@ jobs:
 
           mkdir -p /tmp/cache
 
-          if ! gh release view "$CACHE_TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            echo "Cache miss: release ${CACHE_TAG} not found, will build from scratch"
+          
+          if ! gh release view "$CACHE_TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then          
+              echo "Cache miss: release ${CACHE_TAG} not found, will build from scratch"          
           elif ! gh release download "$CACHE_TAG" -R "$GITHUB_REPOSITORY" \
-               -D /tmp/cache -p 'toolchain.tar.gz-*' -p 'ccache_topdir.tar.gz-*'; then
-            echo "Cache miss: download failed, will build from scratch"
-          elif ! ls /tmp/cache/toolchain.tar.gz-* >/dev/null 2>&1; then
-            echo "Toolchain asset missing, treating as cache miss"
+              -D /tmp/cache -p 'toolchain.tar.gz-*' -p 'ccache_topdir.tar.gz-*'; then          
+              echo "Cache miss: download failed, will build from scratch"          
+          elif ! ls /tmp/cache/toolchain.tar.gz-* >/dev/null 2>&1; then          
+              echo "Toolchain asset missing, treating as cache miss"          
           else
-            mkdir -p /workdir/openwrt/staging_dir
-            cat /tmp/cache/toolchain.tar.gz-* | tar xzf - -C /workdir/openwrt/staging_dir
-            echo "Toolchain cache restored"
-
-            if ls /tmp/cache/ccache_topdir.tar.gz-* >/dev/null 2>&1; then
-              cat /tmp/cache/ccache_topdir.tar.gz-* | tar xzf - -C /workdir/openwrt
-              echo "ccache (openwrt/.ccache) restored"
-            fi
-
-            if ls -d /workdir/openwrt/staging_dir/tool* >/dev/null 2>&1; then
-              sed -i 's/ $(tool.*\/stamp-compile)//;' Makefile
-              sed -i 's/ $(tool.*\/stamp-install)//;' Makefile
-              echo "Toolchain building skipped"
-              echo "TC_HIT=1" >> $GITHUB_ENV
-            else
-              echo "staging_dir/tool* NOT restored, treating as cache miss, will build toolchain from scratch"
-              rm -rf /workdir/openwrt/staging_dir
-            fi
-          fi
+          
+              mkdir -p /workdir/openwrt/staging_dir          
+              cat /tmp/cache/toolchain.tar.gz-* | tar xzf - -C /workdir/openwrt/staging_dir          
+              echo "Toolchain cache restored"          
+              if ls -d /workdir/openwrt/staging_dir/tool* >/dev/null 2>&1; then          
+                  sed -i 's/ $(tool.*\/stamp-compile)//;' Makefile          
+                  sed -i 's/ $(tool.*\/stamp-install)//;' Makefile          
+                  echo "Toolchain building skipped"          
+                  echo "TC_HIT=1" >> $GITHUB_ENV          
+              else
+          
+                  echo "staging_dir/tool* NOT restored, treating as cache miss, will build toolchain from scratch"          
+                  rm -rf /workdir/openwrt/staging_dir          
+              fi          
+          fi          
+          # ccache 独立恢复，不依赖 Toolchain 是否命中
+          if ls /tmp/cache/ccache_topdir.tar.gz-* >/dev/null 2>&1; then          
+              cat /tmp/cache/ccache_topdir.tar.gz-* | tar xzf - -C /workdir/openwrt          
+              if [ -d /workdir/openwrt/.ccache ]; then
+                  echo "ccache (openwrt/.ccache) restored: $(du -sh /workdir/openwrt/.ccache 2>/dev/null | cut -f1)"
+              else
+                  echo "WARNING: ccache archive extracted but .ccache directory missing"
+              fi          
+          else          
+              echo "ccache asset missing, treating as cache miss"          
+          fi          
           rm -rf /tmp/cache
 
           # dl 缓存 (独立 release, 固定 tag)
