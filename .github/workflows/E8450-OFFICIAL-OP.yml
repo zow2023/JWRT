@@ -321,6 +321,7 @@ jobs:
             break
           done
           find dl -size -1024c -exec rm -f {} \;
+          find dl -exec touch -h -d "2020-01-01 00:00:00" {} +
 
 
       # 11. 高效并发编译
