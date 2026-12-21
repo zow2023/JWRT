@@ -63,8 +63,8 @@ jobs:
     runs-on: ${{ github.event.inputs.runner || github.event.client_payload.runner || 'ubuntu-24.04' }}
     timeout-minutes: 360
     # 不取消进行中的任务：中途取消可能留下半截上传的缓存 Release。
-    # 缓存 Release 跨 branch 共享（toolchain 按内容寻址，target 按 branch/config，ccache 跟随工具链）。
-    # 固定 group 串行化，避免两个 run 同时 split + clobber 同一个 tag 拼出混合分卷。
+    # 缓存 Release 是跨 branch 共享的（toolchain 按内容寻址、target 按 branch），
+    # 所以这里用固定 group 串行化，避免两个 run 同时 split + clobber 同一个 tag 拼出混合分卷。
     concurrency:
       group: w6-official-build
       cancel-in-progress: false
@@ -178,30 +178,10 @@ jobs:
             return 0
           }
 
-          # 元数据指纹：路径 + 大小 + mtime + ctime。
-          # ctime 能捕获常规的同大小原位改写（即使 mtime 被恢复）；它不是内容的密码学哈希，
-          # 但比只看路径/大小可靠得多，也避免每轮完整读取数 GB 的 target / ccache。
+          # 目录指纹：路径 + 大小排序后取哈希。比只看总字节数可靠，内容变了但总大小碰巧一样也能发现。
           # 调用方先 cd 到 openwrt 根目录，参数是相对路径（可带通配）。
           sig_of() {
-            [ "$#" -gt 0 ] || { printf ''; return 0; }
-            find "$@" -type f -printf '%p\t%s\t%T@\t%C@\0' 2>/dev/null \
-              | LC_ALL=C sort -z | sha256sum | cut -c1-16
-          }
-
-          # target 内容指纹：tar 流包含路径、类型、权限、符号链接目标和文件内容。
-          # 统一排序并归一化时间/所有者，避免仅因 mtime、uid/gid 不同而误判变化。
-          # 每轮只在编译完成后计算一次；摘要随 target 缓存一起保存，避免恢复时再读一遍数 GB 文件。
-          content_sig_of() {
-            [ "$#" -gt 0 ] || return 1
-            local digest
-            # 子 shell 内开启 pipefail：原实现里 tar 写失败时 sha256sum 仍返回 0，
-            # `|| return 1` 永远不触发——"有防护但失效"比没有防护更危险。
-            digest="$( set -o pipefail
-              LC_ALL=C tar --sort=name --format=gnu --mtime='@0' \
-                --owner=0 --group=0 --numeric-owner -cf - "$@" 2>/dev/null \
-                | sha256sum
-            )" || return 1
-            printf '%s\n' "${digest%% *}" | cut -c1-16
+            find "$@" -type f -printf '%p %s\n' 2>/dev/null | LC_ALL=C sort | sha256sum | cut -c1-16
           }
 
           # 直接解包，不再先 tar -tf 解一遍做校验（7.2G 的 target 相当于白解压一次）。
@@ -298,36 +278,27 @@ jobs:
             echo $(( ( $(date +%s) - $(date -d "$last" +%s) ) / 86400 ))
           }
 
-          # 打包 + 立即 tar -t 校验；打包或校验失败时明确返回非零。
+          # 打包 + 立即 tar -t 校验，坏包直接丢弃
           pack() {
             local out="$1"; shift
-            [ $# -gt 0 ] || return 1
-            # 子 shell 内开启 pipefail：tar 中途失败（磁盘满、权限错）时 zstd 仍可能返回 0，
-            # 生成不完整归档——后面 tar -tf 能兜底，但语义上不该"先污染后校验"。
-            if ! ( set -o pipefail; tar -cf - "$@" | zstd -T0 -3 -o "/tmp/cacheout/${out}.tar.zst" ); then
-              echo "::warning::${out} 打包失败"
-              rm -f "/tmp/cacheout/${out}.tar.zst" "/tmp/cacheout/${out}.contents"
-              return 1
-            fi
+            [ $# -gt 0 ] || return 0
+            tar -cf - "$@" | zstd -T0 -3 -o "/tmp/cacheout/${out}.tar.zst"
             if tar -I zstd -tf "/tmp/cacheout/${out}.tar.zst" > "/tmp/cacheout/${out}.contents"; then
               echo "${out} archive: $(du -h "/tmp/cacheout/${out}.tar.zst" | cut -f1)"
-              return 0
+            else
+              echo "::warning::${out} 归档校验失败, 丢弃"
+              rm -f "/tmp/cacheout/${out}.tar.zst" "/tmp/cacheout/${out}.contents"
             fi
-            echo "::warning::${out} 归档校验失败，丢弃"
-            rm -f "/tmp/cacheout/${out}.tar.zst" "/tmp/cacheout/${out}.contents"
-            return 1
           }
 
-          # 分卷（Release 单文件上限 2GiB）；分卷失败时保留源归档并返回非零。
+          # 分卷（Release 单文件上限 2GiB），分完删掉源包与清单
           split_archives() {
             local d="$1" f
             (
-              cd "$d" || exit 1
-              shopt -s nullglob
+              cd "$d" || exit 0
               for f in *.tar.zst; do
                 [ -f "$f" ] || continue
-                split -b 1900M -d -a 3 "$f" "${f}-" || exit 1
-                compgen -G "${f}-*" >/dev/null || exit 1
+                split -b 1900M -d -a 3 "$f" "${f}-"
                 rm -f "$f"
               done
               rm -f ./*.contents
@@ -382,10 +353,8 @@ jobs:
           rm -rf feeds/packages/lang/rust
           git clone -q https://github.com/sbwml/packages_lang_rust.git feeds/packages/lang/rust
           git -C feeds/packages/lang/rust checkout -q ecc87835376d16ffdee37d1fc674189667f04c56
-          RUST_FEED_COMMIT="$(git -C feeds/packages/lang/rust rev-parse HEAD)"
-          echo "RUST_FEED_COMMIT=$RUST_FEED_COMMIT" >> "$GITHUB_ENV"
           rm -rf feeds/packages/lang/rust/.git
-          echo "rust feed HEAD: $RUST_FEED_COMMIT"
+          echo "rust feed HEAD: $(git -C feeds/packages/lang/rust rev-parse HEAD)"
           ./scripts/feeds install -f rust
 
       - name: Load custom configuration
@@ -425,38 +394,21 @@ jobs:
         working-directory: /workdir/openwrt
         run: make defconfig
 
-      # 三类 key，各管一类缓存：
+      # 三级 key，各管一类缓存：
       #   tc      —— tools/ + toolchain/ 的 tree 哈希与工具链相关选项（内容寻址，跨 branch 可复用）
       #   ccache  —— 跟随工具链（compiler_check=content，编译器内容变了旧条目本就无效）
       #   target  —— 主源码树、顶层构建规则、feed 真实 commit、内核 config-*、diy 脚本/feeds.conf/files、.config
-      # dl/ 不做持久化缓存；每次运行都从 make download 重新获取源码包。
+      # dl/ 不持久化缓存；每次运行都从 make download 重新获取源码包。
       - name: Prepare cache keys
         working-directory: /workdir/openwrt
         run: |
           set -euo pipefail
-          # CACHE_EPOCH 从 workflow_dispatch 手输，可以为任意字符串。拼进 release tag 后
-          # 若含 '/'、空格、'#' 等，gh release create 会在 Save 阶段才失败（晚失败）。
-          # 提前 fail-fast，并只允许 tag 安全字符集。
-          if ! [[ "${CACHE_EPOCH:-}" =~ ^[A-Za-z0-9._-]+$ ]]; then
-            echo "::error::CACHE_EPOCH 含非法字符或为空: '${CACHE_EPOCH:-<empty>}'，只允许 [A-Za-z0-9._-]"
-            exit 1
-          fi
           CACHE_SCOPE="$(printf '%s' "$REPO_BRANCH" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-24)"
           TOOLCHAIN_SOURCE_HASH="$(
             { git rev-parse HEAD:tools; git rev-parse HEAD:toolchain; } | sha256sum | cut -c1-12
           )"
-          TOOLCHAIN_CFG_RE='^(# )?CONFIG_(ARCH|ARCH_64BIT|BIG_ENDIAN|aarch64|arm|mipsel|TARGET_BOARD|TARGET_SUBTARGET|TARGET_mediatek(_[A-Za-z0-9]+)?|TARGET_ARCH_PACKAGES|TARGET_OPTIMIZATION|TARGET_CPU|CPU_TYPE|CPU_SUBTYPE|SOFT_FLOAT|USE_MIPS16|TOOLCHAINOPTS|EXTERNAL_TOOLCHAIN|NATIVE_TOOLCHAIN|EXTERNAL_GCC_VERSION|EXTERNAL_TOOLCHAIN_LIBC_USE_(GLIBC|MUSL)|TOOLCHAIN_(LIBC|PREFIX|ROOT|INC_PATH|LIB_PATH|BIN_PATH)|EXTRA_TARGET_ARCH(_NAME|_OPTS)?|MIPS64_ABI_(N64|N32|O32)|LIBC_USE_(GLIBC|MUSL)|USE_(GLIBC|MUSL)|MUSL_DISABLE_CRYPT_SIZE_HACK|GCC_USE_VERSION_[0-9]+|GCC_USE_GRAPHITE|EXTRA_GCC_CONFIG_OPTIONS|GCC_DEFAULT_(PIE|SSP)|SJLJ_EXCEPTIONS|INSTALL_(GFORTRAN|GCCGO)|BINUTILS_USE_VERSION_[0-9_]+|EXTRA_BINUTILS_CONFIG_OPTIONS|BPF_TOOLCHAIN(_NONE|_PREBUILT|_BUILD_LLVM|_HOST|_HOST_PATH)?|HAS_PREBUILT_LLVM_TOOLCHAIN|USE_LLVM_(HOST|BUILD|PREBUILT)|DWARVES|GDB(_PYTHON)?|NASM)(=.*| is not set)$'
-          # 先把正则过一遍空输入：grep -E 的 rc=1 表示"合法但无匹配"（正常），rc=2 表示"正则语法错"。
-          # 原实现里 rc=2 会被 || true 压成空匹配 → hash 退化为空输入 sha256 前缀 →
-          # 所有 branch 的 TOOLCHAIN_TAG/CCACHE_TAG 突然变成同一个值，且不报任何错。
-          rc=0
-          grep -E "$TOOLCHAIN_CFG_RE" /dev/null >/dev/null 2>&1 || rc=$?
-          if [ "$rc" -eq 2 ]; then
-            echo "::error::TOOLCHAIN_CONFIG_HASH 正则语法错误，拒绝用退化 key 继续"
-            exit 1
-          fi
           TOOLCHAIN_CONFIG_HASH="$(
-            (grep -E "$TOOLCHAIN_CFG_RE" .config || true) \
+            (grep -E '^(# )?CONFIG_(ARCH|ARCH_64BIT|BIG_ENDIAN|aarch64|arm|mipsel|TARGET_BOARD|TARGET_SUBTARGET|TARGET_mediatek(_[A-Za-z0-9]+)?|TARGET_ARCH_PACKAGES|TARGET_OPTIMIZATION|TARGET_CPU|CPU_TYPE|CPU_SUBTYPE|SOFT_FLOAT|USE_MIPS16|TOOLCHAINOPTS|EXTERNAL_TOOLCHAIN|NATIVE_TOOLCHAIN|EXTERNAL_GCC_VERSION|EXTERNAL_TOOLCHAIN_LIBC_USE_(GLIBC|MUSL)|TOOLCHAIN_(LIBC|PREFIX|ROOT|INC_PATH|LIB_PATH|BIN_PATH)|EXTRA_TARGET_ARCH(_NAME|_OPTS)?|MIPS64_ABI_(N64|N32|O32)|LIBC_USE_(GLIBC|MUSL)|USE_(GLIBC|MUSL)|MUSL_DISABLE_CRYPT_SIZE_HACK|GCC_USE_VERSION_[0-9]+|GCC_USE_GRAPHITE|EXTRA_GCC_CONFIG_OPTIONS|GCC_DEFAULT_(PIE|SSP)|SJLJ_EXCEPTIONS|INSTALL_(GFORTRAN|GCCGO)|BINUTILS_USE_VERSION_[0-9_]+|EXTRA_BINUTILS_CONFIG_OPTIONS|BPF_TOOLCHAIN(_NONE|_PREBUILT|_BUILD_LLVM|_HOST|_HOST_PATH)?|HAS_PREBUILT_LLVM_TOOLCHAIN|USE_LLVM_(HOST|BUILD|PREBUILT)|DWARVES|GDB(_PYTHON)?|NASM)(=.*| is not set)$' .config || true) \
               | LC_ALL=C sort | sha256sum | cut -c1-12
           )"
           TOOLCHAIN_TAG="${CACHE_PREFIX}-tc-${TOOLCHAIN_SOURCE_HASH}-${TOOLCHAIN_CONFIG_HASH}"
@@ -486,8 +438,6 @@ jobs:
                     d="$(dirname "$g")"
                     echo "$d $(git -C "$d" rev-parse HEAD 2>/dev/null || echo nogit)"
                   done
-              # Rust feed 的 .git 会在上一步删除，因此必须显式把固定 commit 纳入缓存 key。
-              echo "feeds/packages/lang/rust ${RUST_FEED_COMMIT:-unknown}"
             } | LC_ALL=C sort | sha256sum | cut -c1-12
           )"
           LOCAL_HASH="$(
@@ -504,53 +454,44 @@ jobs:
             echo "${v}=${!v}"
           done
 
-      # 只恢复 ccache；dl/ 每次运行都重新下载，不再从 Release 恢复。
+      # ccache 用一个独立 Release：toolchain 换 key 不会连带丢掉编译器缓存。
+      # 任何校验失败都显式删除对应的坏缓存，坏缓存不跨运行存活。
       - name: Restore ccache (Release)
         id: restore_aux
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # 允许缓存 miss / 下载失败后继续冷启动，但保留 pipefail 检测管道错误。
-          set +e
-          set -o pipefail
+          # GitHub 的默认 shell 是 `bash -e`，这里必须显式 set +e 关掉，
+          # 否则 `cmd; rc=$?` 这种写法会在 cmd 返回非 0 时直接退出整个步骤。
+          set +euo pipefail
           source "$RUNNER_TEMP/cachelib.sh"
           WORK=/workdir/openwrt
           rm -rf /tmp/aux && mkdir -p /tmp/aux
 
-          restore_ccache() {
-            local rc
-            heal_empty_release "$CCACHE_TAG"
-            fetch_prefix "$CCACHE_TAG" ccache /tmp/aux/ccache
-            rc=$?
-            if [ "$rc" -eq 1 ]; then
-              echo "::notice::ccache 缓存未命中"
-              return 1
-            fi
+          restore_one() {
+            local tag="$1" pref="$2" cleanup="$3" rc
+            heal_empty_release "$tag"
+            fetch_prefix "$tag" "$pref" "/tmp/aux/$pref"; rc=$?
+            if [ "$rc" -eq 1 ]; then echo "::notice::${pref} 缓存未命中"; return 1; fi
+            if [ "$rc" -ne 0 ]; then echo "::warning::${pref} 下载出错，本轮按未命中处理（不删缓存）"; return 1; fi
+            unpack_prefix "$pref" "/tmp/aux/$pref" "$WORK"; rc=$?
             if [ "$rc" -ne 0 ]; then
-              echo "::warning::ccache 下载出错，本轮按未命中处理（不删除远端缓存）"
+              echo "::warning::${pref} 归档损坏或解压失败"
+              invalidate_release "$tag"
+              rm -rf "$cleanup"
               return 1
             fi
-
-            unpack_prefix ccache /tmp/aux/ccache "$WORK"
-            rc=$?
-            if [ "$rc" -ne 0 ]; then
-              echo "::warning::ccache 归档损坏或解压失败"
-              invalidate_release "$CCACHE_TAG"
-              rm -rf "$WORK/.ccache"
-              return 1
-            fi
-
-            touch_release "$CCACHE_TAG"
+            touch_release "$tag"
             return 0
           }
 
+          # clean_cache=true 时 ccache 的 Release 会被删掉，这里就不再恢复了
           if [ "$CLEAN_CACHE" = "true" ]; then
             echo "clean_cache=true: 跳过 ccache 恢复"
-          elif restore_ccache; then
+          elif restore_one "$CCACHE_TAG" ccache "$WORK/.ccache"; then
             echo "ccache 已恢复: $(du -sh "$WORK/.ccache" 2>/dev/null | cut -f1)"
             echo "CCACHE_SIG_RESTORED=$(cd "$WORK" && sig_of .ccache)" >> "$GITHUB_ENV"
           fi
-
           rm -rf /tmp/aux
           exit 0
 
@@ -559,20 +500,20 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # 关闭 errexit 以便显式读取命令返回码；pipefail 仍保持开启。
-          set +e
-          set -o pipefail
+          # GitHub 的默认 shell 是 `bash -e`，这里必须显式 set +e 关掉，
+          # 否则 `cmd; rc=$?` 这种写法会在 cmd 返回非 0 时直接退出整个步骤。
+          set +euo pipefail
           source "$RUNNER_TEMP/cachelib.sh"
           WORK=/workdir/openwrt
           rm -f "$MARKER"
           echo "TOOLCHAIN_EXISTS=false" >> "$GITHUB_ENV"
 
-          # 冷编译：工具链 / ccache / target 三个 key 一起作废；dl/ 不持久化，每次重新下载。
+          # 冷编译：工具链 / ccache / target 三个 key 一起作废
           if [ "$CLEAN_CACHE" = "true" ]; then
             invalidate_release "$TOOLCHAIN_TAG"
             invalidate_release "$CCACHE_TAG"
             invalidate_release "$BUILD_TAG"
-            echo "clean_cache=true: 已删除工具链 / ccache / target 缓存，本轮冷编译（dl 也会重新下载）"
+            echo "clean_cache=true: 已删除工具链 / ccache / target 缓存，本轮冷编译"
             exit 0
           fi
 
@@ -611,22 +552,7 @@ jobs:
           fi
 
           if grep -qE '\$\(tool[^)]*/stamp-(compile|install)\)' Makefile; then
-            # sed -i 失败（磁盘满、FS 只读）时 set +e 不报错，必须显式检查，
-            # 否则会写入 TOOLCHAIN_EXISTS=true 造成"假命中"——下一轮用旧 target stamp
-            # 配新工具链，产物不可信。与代码其余部分"宁可 invalidate 不要脏命中"的
-            # 防御风格保持一致。
-            if ! sed -i -E 's/ \$\(tool[^)]*\/stamp-(compile|install)\)//g' Makefile; then
-              echo "::warning::剥离工具链 stamp 依赖失败，按缓存不完整处理"
-              invalidate_release "$TOOLCHAIN_TAG"
-              rm -rf staging_dir build_dir/host build_dir/hostpkg
-              exit 0
-            fi
-            if grep -qE '\$\(tool[^)]*/stamp-(compile|install)\)' Makefile; then
-              echo "::warning::sed 后仍残留工具链 stamp 依赖，按缓存不完整处理"
-              invalidate_release "$TOOLCHAIN_TAG"
-              rm -rf staging_dir build_dir/host build_dir/hostpkg
-              exit 0
-            fi
+            sed -i -E 's/ \$\(tool[^)]*\/stamp-(compile|install)\)//g' Makefile
             echo "Toolchain stamp 依赖已剥离，工具链编译将跳过"
             echo "TOOLCHAIN_EXISTS=true" >> "$GITHUB_ENV"
             touch "$MARKER"
@@ -653,61 +579,41 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         working-directory: /workdir/openwrt
         run: |
-          # 关闭 errexit 以便显式读取命令返回码；pipefail 仍保持开启。
-          set +e
-          set -o pipefail
+          # GitHub 的默认 shell 是 `bash -e`，这里必须显式 set +e 关掉，
+          # 否则 `cmd; rc=$?` 这种写法会在 cmd 返回非 0 时直接退出整个步骤。
+          set +euo pipefail
           source "$RUNNER_TEMP/cachelib.sh"
           echo "BUILD_EXISTS=false" >> "$GITHUB_ENV"
-
-          # target 缓存损坏时的统一清理动作：删远端 + 清本地残留。
-          # 抽函数后每个"判定缓存无效"的分支都只需一行，将来要加清理路径也只改一处。
-          target_cache_reset() {
-            invalidate_release "$BUILD_TAG"
-            rm -rf staging_dir/target-* build_dir/target-* tmp/.build /tmp/tg
-            rm -f .target-cache.sig
-          }
-
           heal_empty_release "$BUILD_TAG"
           fetch_prefix "$BUILD_TAG" target /tmp/tg; rc=$?
-          if [ "$rc" -eq 1 ]; then
-            # 正常 miss：远端没有该 key 的分卷，冷/半冷启动即可。
-            echo "Build cache miss（无该分卷）: ${BUILD_TAG}"
-            rm -rf /tmp/tg
-            exit 0
-          elif [ "$rc" -ne 0 ]; then
-            # 下载出错（网络/API 抽风）：不代表远端损坏，删了反而亏。按 miss 继续。
-            echo "::warning::target 缓存下载出错（保留远端资产不删）: ${BUILD_TAG}"
+          if [ "$rc" -ne 0 ]; then
+            echo "Build cache miss: ${BUILD_TAG}"
             rm -rf /tmp/tg
             exit 0
           fi
           unpack_prefix target /tmp/tg "$PWD"; rc=$?
           if [ "$rc" -ne 0 ]; then
             echo "::warning::target 归档损坏或解压失败，删除该缓存并重建"
-            target_cache_reset
+            invalidate_release "$BUILD_TAG"
+            rm -rf staging_dir/target-* build_dir/target-* tmp/.build /tmp/tg
             exit 0
           fi
-          # staging_dir 与 build_dir 必须同时在：只要缺一边，增量编译就会失效（stamp 找不到），
-          # 属于"半命中"——不引入错结果但会白跑一整轮。宁可 invalidate 重建。
-          if ! compgen -G 'staging_dir/target-*' >/dev/null || \
-             ! compgen -G 'build_dir/target-*' >/dev/null; then
-            echo "::warning::target 归档缺少 staging_dir/target-* 或 build_dir/target-*，删除该缓存并重建"
-            target_cache_reset
+          if ! compgen -G 'staging_dir/target-*' >/dev/null; then
+            echo "::warning::target 归档缺少 staging_dir/target-*，删除该缓存并重建"
+            invalidate_release "$BUILD_TAG"
+            rm -rf staging_dir/target-* build_dir/target-* tmp/.build /tmp/tg
             exit 0
           fi
           # tmp/.build 是 prepare-tmpinfo touch 出来的普通文件，不是目录
           if [ ! -f tmp/.build ]; then
             echo "::warning::target 归档缺少 tmp/.build（所有 stamp 的前置依赖），按缓存不完整处理"
-            target_cache_reset
+            invalidate_release "$BUILD_TAG"
+            rm -rf staging_dir/target-* build_dir/target-* tmp/.build /tmp/tg
             exit 0
           fi
           echo "BUILD_EXISTS=true" >> "$GITHUB_ENV"
-          # 新版缓存附带 target 内容指纹；旧缓存没有该文件时，本轮会计算并补写一次。
-          if [ -s .target-cache.sig ]; then
-            TARGET_SIG_RESTORED="$(cat .target-cache.sig)"
-            echo "TARGET_SIG_RESTORED=$TARGET_SIG_RESTORED" >> "$GITHUB_ENV"
-          else
-            echo "::notice::target 缓存没有内容指纹，本轮结束后会建立指纹"
-          fi
+          # 记下恢复后的目录指纹：Save target 时指纹没变就说明这轮什么都没新编，可以跳过重传
+          echo "TARGET_SIG_RESTORED=$(sig_of staging_dir/target-* build_dir/target-* tmp/.build)" >> "$GITHUB_ENV"
           du -sh staging_dir/target-* build_dir/target-* 2>/dev/null | head -8
           touch_release "$BUILD_TAG"
           rm -rf /tmp/tg
@@ -753,46 +659,43 @@ jobs:
         working-directory: /workdir/openwrt
         run: |
           set -o pipefail
-
           echo "started=true" >> "$GITHUB_OUTPUT"
           date +"start %T"
           df -h /workdir || true
-
-          export FORCE_UNSAFE_CONFIGURE=1
-          export CCACHE_DIR="$PWD/.ccache"
+          export CCACHE_DIR=/workdir/openwrt/.ccache
           export CCACHE_LOGFILE="$CCACHE_LOG"
           export CCACHE_COMPILERCHECK=content
-          export CCACHE_BASEDIR="$PWD"
+          export CCACHE_BASEDIR=/workdir/openwrt
           export CCACHE_NOHASHDIR=1
+          export CCACHE_SLOPPINESS="$CCACHE_SLOPPINESS"
           export CCACHE_UMASK=002
-
-          mkdir -p "$CCACHE_DIR"
-
           echo "===== ccache 配置 ====="
-          grep -E '^CONFIG_CCACHE=y' .config || \
-            echo "::warning::CONFIG_CCACHE 未启用，ccache 不参与本次编译"
-
-          ccache --max-size="${CCACHE_MAX_SIZE:-8G}"
+          grep -E '^CONFIG_CCACHE=y' .config || echo "::warning::CONFIG_CCACHE 未启用, ccache 不参与本次编译"
+          ccache --max-size="$CCACHE_MAX_SIZE"
+          ccache --set-config=compiler_check=content
+          ccache --set-config=hash_dir=false
+          ccache --set-config=base_dir=/workdir/openwrt
+          ccache --set-config=sloppiness="$CCACHE_SLOPPINESS"
           ccache --set-config=compression=true
           ccache --set-config=compression_level=1
-          ccache -p | grep -Ei \
-            'cache_dir|max_size|compiler_check|hash_dir|base_dir|sloppiness|compression' || true
+          ccache -p | grep -Ei 'cache_dir|max_size|compiler_check|hash_dir|base_dir|sloppiness|compression' || true
           ccache -z
+          export FORCE_UNSAFE_CONFIGURE=1
 
           # ===== OpenWrt 子 make 任务耗时追踪 =====
-          TRACK_FILE="$PWD/build-task-timings.txt"
+          TRACK_FILE="/workdir/openwrt/build-task-timings.txt"
           TRACK_STOP="/tmp/openwrt-tracker-stop"
-          TRACK_LOG="/tmp/openwrt-tracker.log"
-          rm -f "$TRACK_STOP" "$TRACK_FILE" "$TRACK_LOG"
+          rm -f "$TRACK_STOP" "$TRACK_FILE"
 
           cat > /tmp/openwrt-make-tracker.py <<'PY'
           import os
           import time
+          import shlex
           from datetime import datetime, timezone
 
           STOP = "/tmp/openwrt-tracker-stop"
-          OUTPUT = os.path.join(os.getcwd(), "build-task-timings.txt")
-          INTERVAL = 0.5
+          OUTPUT = "/workdir/openwrt/build-task-timings.txt"
+          INTERVAL = 0.25
 
           active = {}
           finished = []
@@ -817,7 +720,7 @@ jobs:
                           raw = f.read()
 
                       args = [
-                          x.decode("utf-8", "replace")
+                          x.decode(errors="replace")
                           for x in raw.split(b"\0") if x
                       ]
 
@@ -846,88 +749,83 @@ jobs:
                       if not target:
                           continue
 
-                      # 只统计 OpenWrt 源码树中的任务。
+                      # 只统计 OpenWrt 源码树中的任务
                       if not any(x in directory for x in (
-                          "/package/", "/feeds/", "/target/", "/toolchain/"
+                          "/package/", "/feeds/", "/target/",
+                          "/toolchain/"
                       )):
                           continue
 
-                      with open(f"/proc/{pid}/stat", "r") as f:
+                      with open(f"/proc/{pid}/stat") as f:
                           stat = f.read()
 
-                      # comm 字段可能包含空格，必须从最后一个 ')' 后解析。
                       fields = stat[stat.rfind(")") + 2:].split()
-                      if len(fields) <= 19:
-                          continue
-
                       process_start = fields[19]
+
                       key = (pid, process_start)
-                      found[key] = f"{directory} {target}"
+                      found[key] = (
+                          f"{directory} {target}"
+                      )
 
                   except (OSError, IndexError, ValueError):
                       continue
 
               return found
 
-          def update(current):
+          with open(OUTPUT, "w", buffering=1) as out:
+              out.write(
+                  "状态\t耗时秒\t开始UTC\t结束UTC\tPID\t任务\n"
+              )
+
+              while not os.path.exists(STOP):
+                  current = scan()
+                  now_mono = time.monotonic()
+                  now_wall = timestamp()
+
+                  for key, task in current.items():
+                      if key not in active:
+                          active[key] = {
+                              "task": task,
+                              "start": now_mono,
+                              "start_wall": now_wall
+                          }
+
+                  for key in list(active):
+                      if key not in current:
+                          item = active.pop(key)
+                          elapsed = now_mono - item["start"]
+
+                          finished.append((
+                              elapsed, key, item, now_wall, "已结束"
+                          ))
+
+                  time.sleep(INTERVAL)
+
+              # 结束时仍然存在的任务单独标记
               now_mono = time.monotonic()
               now_wall = timestamp()
 
-              for key, task in current.items():
-                  if key not in active:
-                      active[key] = {
-                          "task": task,
-                          "start": now_mono,
-                          "start_wall": now_wall,
-                      }
+              for key, item in active.items():
+                  elapsed = now_mono - item["start"]
+                  finished.append((
+                      elapsed, key, item, now_wall, "结束时仍运行"
+                  ))
 
-              for key in list(active):
-                  if key not in current:
-                      item = active.pop(key)
-                      elapsed = now_mono - item["start"]
-                      finished.append((
-                          elapsed, key, item, now_wall, "已结束"
-                      ))
-
-          print("任务追踪器已启动", flush=True)
-
-          while True:
-              update(scan())
-              if os.path.exists(STOP):
-                  break
-              time.sleep(INTERVAL)
-
-          # 收到停止信号后再扫描一次，尽量补记最后一批刚结束的 make 任务。
-          update(scan())
-
-          now_mono = time.monotonic()
-          now_wall = timestamp()
-
-          for key, item in list(active.items()):
-              elapsed = now_mono - item["start"]
-              finished.append((
-                  elapsed, key, item, now_wall, "结束时仍运行"
-              ))
-
-          with open(OUTPUT, "w", encoding="utf-8") as out:
-              out.write("状态\t耗时秒\t开始UTC\t结束UTC\tPID\t任务\n")
               for elapsed, key, item, end, status in sorted(
                   finished, reverse=True, key=lambda x: x[0]
               ):
+                  pid = key[0]
                   out.write(
                       f"{status}\t{elapsed:.1f}\t"
                       f"{item['start_wall']}\t{end}\t"
-                      f"{key[0]}\t{item['task']}\n"
+                      f"{pid}\t{item['task']}\n"
                   )
 
-          print(
-              f"任务追踪结束，共记录 {len(finished)} 个任务：{OUTPUT}",
-              flush=True
-          )
+          print("任务追踪结束，统计文件：", OUTPUT)
           PY
 
           python3 -u /tmp/openwrt-make-tracker.py \
-            > "$TRACK_LOG" 2>&1 &
+            > /tmp/openwrt-tracker.log 2>&1 &
           TRACK_PID=$!
 
           stop_tracker() {
@@ -935,127 +833,65 @@ jobs:
               touch "$TRACK_STOP"
               wait "$TRACK_PID" || true
               TRACK_PID=""
-            fi
-
-            echo "===== 子 make 任务耗时 TOP 30 ====="
-            if [ -s "$TRACK_FILE" ]; then
-              head -31 "$TRACK_FILE"
-            else
-              echo "::warning::没有生成任务耗时报告"
-              [ ! -s "$TRACK_LOG" ] || cat "$TRACK_LOG"
+              echo "===== 子 make 任务耗时 TOP 30 ====="
+              if [ -f "$TRACK_FILE" ]; then
+                head -31 "$TRACK_FILE"
+              fi
             fi
           }
 
-          # 编译失败退出时也自动停止追踪。
+          # 编译失败退出时也自动停止追踪
           trap stop_tracker EXIT
+          # ===== 追踪器启动完毕 =====
 
           START_TS="$(date +%s)"
-          JOBS="$(nproc)"
-          echo "并行编译任务数: $JOBS"
-
-          # 注意：不能写成 `if ! make ...; then RC=$?`——! 会把 $? 取反成 0，
-          # 永远拿不到 make 的真实退出码。用顺序执行 + 立即捕获。
-          make -j"$JOBS"
-          RC=$?
-          if [ "$RC" -ne 0 ]; then
+          if ! make -j"$(nproc)"; then
             ELAPSED=$(( $(date +%s) - START_TS ))
-            echo "::warning::并行编译失败 rc=${RC} elapsed=${ELAPSED}s"
-            # 137 = SIGKILL（常见于 OOM killer），143 = SIGTERM。
-            # 这两类失败串行重试也无意义，直接失败节省数小时。
-            case "$RC" in
-              137|143)
-                echo "::error::疑似 OOM 或信号终止（rc=${RC}），串行重试无意义，直接失败"
-                date +"fail %T"
-                exit 1
-                ;;
-            esac
-            # 沿用原策略：并行编译耗时不足 4 小时才尝试串行重试。
-            # 该阈值是启发式判断，不代表 Job 一定还剩足够时间。
+            # 只有时间还够（step 上限 6h）才按老习惯用 -j1 串行重试一遍，否则直接失败省得白白耗到超时
             if [ "$ELAPSED" -lt 14400 ]; then
-              echo "::warning::并行编译失败（已用 ${ELAPSED}s），改用 -j1 V=s 重试"
-              make -j1 V=s || {
-                echo "::error::串行重试编译失败"
-                date +"fail %T"
-                exit 1
-              }
+              echo "并行编译失败（已用 ${ELAPSED}s），改用 -j1 V=s 重试"
+              make -j1 V=s || { echo "::error::编译失败"; date +"fail %T"; exit 1; }
             else
-              echo "::error::并行编译失败且已用 ${ELAPSED}s，不再串行重试"
+              echo "::error::编译失败且已用 ${ELAPSED}s，不再串行重试"
               date +"fail %T"
               exit 1
             fi
           fi
-
+          # 编译结束，停止追踪并输出统计
           stop_tracker
           trap - EXIT
 
+          echo "status=success" >> "$GITHUB_OUTPUT"
           date +"end %T"
-
-          # 先识别 .config 中明确选中的设备；多个设备时不随意挑第一个。
-          mapfile -t CONFIG_DEVICES < <(
-            sed -nE \
-              's/^CONFIG_TARGET_DEVICE_.*_DEVICE_([A-Za-z0-9_.-]+)=y[[:space:]]*$/\1/p' \
-              .config
-          )
-
-          DEVICE_NAME=""
-          if [ "${#CONFIG_DEVICES[@]}" -eq 1 ]; then
-            DEVICE_NAME="${CONFIG_DEVICES[0]}"
-          elif [ "${#CONFIG_DEVICES[@]}" -gt 1 ]; then
-            echo "::warning::检测到多个 CONFIG_TARGET_DEVICE，跳过设备名自动选择"
-          fi
-
-          if [ -z "$DEVICE_NAME" ] && [ "${#CONFIG_DEVICES[@]}" -eq 0 ]; then
-            mapfile -t CONFIG_PROFILES < <(
-              sed -nE \
-                's/^CONFIG_TARGET_PROFILE="?DEVICE_([A-Za-z0-9_.-]+)"?[[:space:]]*$/\1/p' \
-                .config
-            )
-            if [ "${#CONFIG_PROFILES[@]}" -eq 1 ]; then
-              DEVICE_NAME="${CONFIG_PROFILES[0]}"
-            fi
-          fi
-
+          # 三种写法都试一遍：多设备配置的 DEVICE_*=y、单 profile 的 TARGET_PROFILE、最后兜底看产物文件名
+          DEVICE_NAME="$(sed -nE \
+              -e 's/^CONFIG_TARGET_DEVICE_.*_DEVICE_([A-Za-z0-9_.-]+)=y[[:space:]]*$/\1/p' \
+              -e 's/^CONFIG_TARGET_PROFILE="?DEVICE_([A-Za-z0-9_.-]+)"?[[:space:]]*$/\1/p' \
+              .config 2>/dev/null | head -1)"
           if [ -z "$DEVICE_NAME" ]; then
-            BOARD="$(sed -nE 's/^CONFIG_TARGET_BOARD="?([^"]+)"?$/\1/p' .config | head -1)"
-            SUBTARGET="$(sed -nE 's/^CONFIG_TARGET_SUBTARGET="?([^"]+)"?$/\1/p' .config | head -1)"
-
-            if [ -n "$BOARD" ] && [ -n "$SUBTARGET" ]; then
-              shopt -s nullglob
-              MANIFESTS=( "bin/targets/$BOARD/$SUBTARGET/"*.manifest )
-              if [ "${#MANIFESTS[@]}" -eq 1 ]; then
-                MANIFEST_BASE="$(basename "${MANIFESTS[0]}" .manifest)"
-                PREFIX="openwrt-${BOARD}-${SUBTARGET}-"
-                if [[ "$MANIFEST_BASE" == "$PREFIX"* ]]; then
-                  DEVICE_NAME="${MANIFEST_BASE#"$PREFIX"}"
-                else
-                  DEVICE_NAME="$MANIFEST_BASE"
-                fi
-              elif [ "${#MANIFESTS[@]}" -gt 1 ]; then
-                echo "::warning::当前 target 目录存在多个 manifest，跳过文件名回退识别"
-              fi
+            MANIFEST="$(ls bin/targets/*/*/*.manifest 2>/dev/null | head -1 || true)"
+            if [ -n "$MANIFEST" ]; then
+              BOARD="$(sed -nE 's/^CONFIG_TARGET_BOARD="?([^"]+)"?$/\1/p' .config | head -1)"
+              SUBTARGET="$(sed -nE 's/^CONFIG_TARGET_SUBTARGET="?([^"]+)"?$/\1/p' .config | head -1)"
+              DEVICE_NAME="$(basename "$MANIFEST" .manifest)"
+              DEVICE_NAME="${DEVICE_NAME#openwrt-${BOARD}-${SUBTARGET}-}"
             fi
           fi
-
           echo "DEVICE_NAME 解析结果: ${DEVICE_NAME:-<empty>}"
 
           if [ -n "$DEVICE_NAME" ]; then
             echo "DEVICE_NAME=_${DEVICE_NAME}" >> "$GITHUB_ENV"
             echo "已解析到设备后缀: _${DEVICE_NAME}"
           else
-            echo "::warning::未解析到唯一 DEVICE_NAME，ARTIFACT_SUFFIX 将回落到 _unknown"
+            echo "::warning::未解析到 DEVICE_NAME（多设备或自定义 profile？），ARTIFACT_SUFFIX 将回落到 _unknown；请检查 .config 里的 CONFIG_TARGET_DEVICE_*/CONFIG_TARGET_PROFILE"
           fi
 
           echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> "$GITHUB_ENV"
-          echo "status=success" >> "$GITHUB_OUTPUT"
 
       - name: ccache diagnostics
         if: always()
+        working-directory: /workdir/openwrt
         run: |
-          if [ ! -d /workdir/openwrt ]; then
-            echo "::notice::源码目录不存在，跳过 ccache diagnostics"
-            exit 0
-          fi
-          cd /workdir/openwrt
           export CCACHE_DIR=/workdir/openwrt/.ccache
           echo "===== make 内真实生效的 CCACHE 变量 ====="
           make -pn 2>/dev/null | grep -E '^ *CCACHE[A-Z_]* *[:+?]?=' | sort -u | head -20 || echo "(none)"
@@ -1070,7 +906,7 @@ jobs:
             echo "(no $CCACHE_LOG)"
           fi
 
-      # 编译失败也保存已生成的 ccache，避免冷编译中断后丢失编译器缓存。
+      # 编译失败也要把 ccache 存回去：冷编译最容易挂在半路，丢掉编译器缓存等于下一轮从零开始。
       - name: Save ccache (Release)
         if: always() && steps.compile.outputs.started == 'true' && env.SKIP_SAVING != 'true'
         continue-on-error: true
@@ -1078,72 +914,53 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         working-directory: /workdir/openwrt
         run: |
-          # 关闭 errexit 以便显式处理上传失败；保留 pipefail 检测管道错误。
-          set +e
-          set -o pipefail
+          # GitHub 的默认 shell 是 `bash -e`，这里必须显式 set +e 关掉，
+          # 否则 `cmd; rc=$?` 这种写法会在 cmd 返回非 0 时直接退出整个步骤。
+          set +euo pipefail
           source "$RUNNER_TEMP/cachelib.sh"
-
           if [ -z "${CCACHE_TAG:-}" ]; then
-            echo "::notice::ccache key 未生成（前面的步骤失败），本轮不回写 ccache"
+            echo "::notice::缓存 key 未生成（前面的步骤失败），本轮不回写 ccache"
             exit 0
           fi
-
           COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+          # 与恢复时的目录指纹比一下：一模一样说明这一轮什么都没新增，不用再传一遍
           CC_SIG="$(sig_of .ccache)"
           SKIP_CC=false
-
-          if [ -n "${CCACHE_SIG_RESTORED:-}" ] && [ "$CC_SIG" = "$CCACHE_SIG_RESTORED" ]; then
-            SKIP_CC=true
-          fi
-
-          echo "ccache metadata sig=${CC_SIG:-none} restored=${CCACHE_SIG_RESTORED:-none} skip=${SKIP_CC}"
-
+          if [ -n "${CCACHE_SIG_RESTORED:-}" ] && [ "$CC_SIG" = "$CCACHE_SIG_RESTORED" ]; then SKIP_CC=true; fi
+          echo "ccache sig=${CC_SIG:-none} restored=${CCACHE_SIG_RESTORED:-none} skip=${SKIP_CC}"
           if [ "$SKIP_CC" = true ]; then
-            echo "ccache 与恢复时的元数据指纹一致，跳过重传"
+            echo "ccache 与恢复时一致，跳过重传"
             exit 0
           fi
-
           if [ ! -d .ccache ]; then
             echo "::notice::本轮没有 .ccache 目录，跳过回写"
             exit 0
           fi
-
           rm -rf /tmp/cacheout && mkdir -p /tmp/cacheout
+          # 量一次磁盘：ENOSPC 是"建了 Release 却传不上去"的头号原因
           FREE_MB="$(df -Pm /tmp | awk 'NR==2{print $4}')"
           echo "free /tmp = ${FREE_MB}MB"
-
           if [ "${FREE_MB:-0}" -lt 4000 ]; then
             echo "::warning::剩余空间 ${FREE_MB}MB 偏少，跳过 ccache 打包"
             rm -rf /tmp/cacheout
             exit 0
           fi
-
-          if ! pack ccache .ccache; then
-            echo "::warning::ccache 打包失败，跳过上传"
+          pack ccache .ccache
+          if ! compgen -G '/tmp/cacheout/*.tar.zst' >/dev/null; then
+            echo "本轮没有需要上传的分卷"
             rm -rf /tmp/cacheout
             exit 0
           fi
-
-          if [ ! -f /tmp/cacheout/ccache.contents ]; then
-            echo "::warning::ccache 归档不可用，跳过上传"
-            rm -rf /tmp/cacheout
-            exit 0
-          fi
-
-          if ! split_archives /tmp/cacheout; then
-            echo "::warning::ccache 分卷失败，跳过上传"
-            rm -rf /tmp/cacheout
-            exit 0
-          fi
-
+          split_archives /tmp/cacheout
           cd /tmp/cacheout
+          FAIL=0
           publish_prefix "$CCACHE_TAG" ccache "OpenWrt ccache (W6-OFFICIAL)" \
-            "tag=${CCACHE_TAG} commit=${COMMIT} date=$(date -u +%FT%TZ)" || \
-            echo "::warning::ccache 上传失败，已有远端资产保留，下一轮可重试"
-
+            "tag=${CCACHE_TAG} commit=${COMMIT} date=$(date -u +%FT%TZ)" || FAIL=1
           cd /workdir/openwrt
           rm -rf /tmp/cacheout
+          [ "$FAIL" = "0" ] || echo "::warning::ccache 上传失败，已有资产保留，下一轮会补传"
 
+      # 宿主侧真正变化才重传工具链，否则这一轮只滚 ccache
       - name: Save Toolchain (Release)
         if: steps.compile.outputs.status == 'success' && env.SKIP_SAVING != 'true'
         continue-on-error: true
@@ -1151,9 +968,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         working-directory: /workdir/openwrt
         run: |
-          # 关闭 errexit 以便显式读取命令返回码；pipefail 仍保持开启。
-          set +e
-          set -o pipefail
+          # GitHub 的默认 shell 是 `bash -e`，这里必须显式 set +e 关掉，
+          # 否则 `cmd; rc=$?` 这种写法会在 cmd 返回非 0 时直接退出整个步骤。
+          set +euo pipefail
           source "$RUNNER_TEMP/cachelib.sh"
           if [ -z "${TOOLCHAIN_TAG:-}" ]; then
             echo "::notice::缓存 key 未生成，本轮不回写工具链"
@@ -1184,11 +1001,7 @@ jobs:
             rm -rf /tmp/cacheout
             exit 1
           fi
-          if ! pack toolchain "${TPATHS[@]}"; then
-            echo "::error::工具链打包失败"
-            rm -rf /tmp/cacheout
-            exit 1
-          fi
+          pack toolchain "${TPATHS[@]}"
           if [ ! -f /tmp/cacheout/toolchain.contents ] || \
              ! grep -Eq '^staging_dir/host/?$' /tmp/cacheout/toolchain.contents || \
              ! grep -Eq '^build_dir/host/?' /tmp/cacheout/toolchain.contents || \
@@ -1197,11 +1010,7 @@ jobs:
             rm -rf /tmp/cacheout
             exit 1
           fi
-          if ! split_archives /tmp/cacheout; then
-            echo "::error::工具链归档分卷失败"
-            rm -rf /tmp/cacheout
-            exit 1
-          fi
+          split_archives /tmp/cacheout
           cd /tmp/cacheout
           publish_prefix "$TOOLCHAIN_TAG" toolchain "OpenWrt build cache (W6-OFFICIAL)" \
             "tag=${TOOLCHAIN_TAG} commit=${COMMIT} date=$(date -u +%FT%TZ)" || true
@@ -1209,16 +1018,16 @@ jobs:
           rm -rf /tmp/cacheout
 
       - name: Save target build (Release)
-        # 恢复过且这一轮元数据指纹未变化时跳过重传。
+        # 恢复过（BUILD_EXISTS=true）且这一轮没有新编东西时才跳过重传，判断放在下面用目录大小比
         if: steps.compile.outputs.status == 'success' && env.CACHE_BUILD_DIR == 'true' && env.SKIP_SAVING != 'true'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         working-directory: /workdir/openwrt
         run: |
-          # 关闭 errexit 以便显式读取命令返回码；pipefail 仍保持开启。
-          set +e
-          set -o pipefail
+          # GitHub 的默认 shell 是 `bash -e`，这里必须显式 set +e 关掉，
+          # 否则 `cmd; rc=$?` 这种写法会在 cmd 返回非 0 时直接退出整个步骤。
+          set +euo pipefail
           source "$RUNNER_TEMP/cachelib.sh"
           if [ -z "${BUILD_TAG:-}" ]; then
             echo "::notice::缓存 key 未生成，本轮不回写 target"
@@ -1226,110 +1035,56 @@ jobs:
           fi
           shopt -s nullglob
           CAND=(staging_dir/target-* build_dir/target-* tmp/.build)
-          CUR_SIG="$(content_sig_of "${CAND[@]}")"
-          if [ -z "$CUR_SIG" ]; then
-            echo "::warning::无法计算 target 内容指纹，跳过缓存回写以避免覆盖有效缓存"
-            exit 0
-          fi
-
-          if [ -n "${TARGET_SIG_RESTORED:-}" ] && [ "$CUR_SIG" = "$TARGET_SIG_RESTORED" ]; then
-            echo "target 文件内容未变化（sig=${CUR_SIG}），跳过重传"
-            exit 0
-          fi
-
+          # 恢复过且目录指纹和恢复时完全一样：这一轮只走了 image 生成，没新编任何包，不必再传 7G
           if [ -n "${TARGET_SIG_RESTORED:-}" ]; then
-            echo "target 内容发生变化: ${TARGET_SIG_RESTORED} -> ${CUR_SIG}"
-          else
-            echo "本轮没有可比较的旧内容指纹，将建立新指纹: ${CUR_SIG}"
+            CUR_SIG="$(sig_of "${CAND[@]}")"
+            if [ "$CUR_SIG" = "$TARGET_SIG_RESTORED" ]; then
+              echo "target 与恢复时完全一致（sig=${CUR_SIG}），跳过重传"
+              exit 0
+            fi
+            echo "target 有变化: ${TARGET_SIG_RESTORED} -> ${CUR_SIG}"
           fi
-
-          printf '%s\n' "$CUR_SIG" > .target-cache.sig
           TP=()
-          for p in "${CAND[@]}" .target-cache.sig; do [ -e "$p" ] && TP+=("$p"); done
+          for p in "${CAND[@]}"; do [ -e "$p" ] && TP+=("$p"); done
           if [ ${#TP[@]} -eq 0 ]; then echo "::notice::无可缓存的 target 目录"; exit 0; fi
           rm -rf /tmp/cacheout && mkdir -p /tmp/cacheout
-          if ! pack target "${TP[@]}"; then
-            echo "::warning::target 打包失败，不发布"
-            rm -rf /tmp/cacheout
-            exit 0
-          fi
+          pack target "${TP[@]}"
           if [ ! -f /tmp/cacheout/target.contents ]; then
             echo "::warning::target 归档不可用，不发布"; rm -rf /tmp/cacheout; exit 0
           fi
           if ! grep -Eq '^staging_dir/target-[^/]+/?' /tmp/cacheout/target.contents; then
             echo "::warning::target 归档缺 staging_dir/target-*，不发布"; rm -rf /tmp/cacheout; exit 0
           fi
-          if ! split_archives /tmp/cacheout; then
-            echo "::warning::target 归档分卷失败，不发布"
-            rm -rf /tmp/cacheout
-            exit 0
-          fi
+          split_archives /tmp/cacheout
           cd /tmp/cacheout
           publish_prefix "$BUILD_TAG" target "OpenWrt target build cache (W6-OFFICIAL)" \
             "tag=${BUILD_TAG} feeds=${FEEDS_HASH} epoch=${CACHE_EPOCH} date=$(date -u +%FT%TZ)" || true
           cd /workdir/openwrt
           rm -rf /tmp/cacheout
 
-      # 保留本轮使用的三类缓存；其他缓存按最后使用时间过期清理。
-      # 旧版 DL Release 不再使用，清理时直接删除。
+      # 只保留本轮真正用到的三个缓存 Release；上一轮的 target 缓存（tag 不同）直接删掉
       - name: Cleanup stale cache releases
         if: always() && env.SKIP_SAVING != 'true' && steps.compile.outputs.status == 'success'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set +e
-          set -o pipefail
+          # GitHub 的默认 shell 是 `bash -e`，这里必须显式 set +e 关掉。
+          set +euo pipefail
           source "$RUNNER_TEMP/cachelib.sh"
-
           if [ -z "${TOOLCHAIN_TAG:-}" ] || [ -z "${BUILD_TAG:-}" ] || [ -z "${CCACHE_TAG:-}" ]; then
             echo "缓存 key 不完整，跳过清理"
             exit 0
           fi
-
-          RETENTION_DAYS="${CACHE_RETENTION_DAYS:-30}"
-          if ! [[ "$RETENTION_DAYS" =~ ^[0-9]+$ ]]; then
-            echo "::warning::CACHE_RETENTION_DAYS 非数字，回退到 30 天"
-            RETENTION_DAYS=30
-          fi
-
-          echo "===== 清理缓存 Release（保留最近 ${RETENTION_DAYS} 天）====="
-          RELEASE_TAGS="$(gh release list -R "$GITHUB_REPOSITORY" --json tagName --limit 1000 \
-            -q '.[].tagName' 2>/dev/null)"
-          if [ $? -ne 0 ]; then
-            echo "::warning::读取 Release 列表失败，跳过清理"
-            exit 0
-          fi
-
-          while IFS= read -r tag; do
-            [ -n "$tag" ] || continue
-            [[ "$tag" == "${CACHE_PREFIX}-"* ]] || continue
-
+          echo "===== 清理旧缓存 Release（只留本轮这三个）====="
+          for tag in $(gh release list -R "$GITHUB_REPOSITORY" --json tagName --limit 1000 \
+                        -q '.[].tagName' | grep -E "^${CACHE_PREFIX}-" || true); do
             case "$tag" in
-              "$TOOLCHAIN_TAG"|"$BUILD_TAG"|"$CCACHE_TAG")
-                continue
-                ;;
-              "${CACHE_PREFIX}-dl-"*)
-                echo "删除已停用的旧 DL 缓存 Release: $tag"
-                gh release delete "$tag" -R "$GITHUB_REPOSITORY" -y --cleanup-tag || true
-                continue
-                ;;
+              "$TOOLCHAIN_TAG"|"$BUILD_TAG"|"$CCACHE_TAG") continue ;;
             esac
-
-            AGE_DAYS="$(release_age_days "$tag" 2>/dev/null)"
-            if ! [[ "$AGE_DAYS" =~ ^[0-9]+$ ]]; then
-              echo "::warning::无法判断 ${tag} 的最后使用时间，暂不删除"
-              continue
-            fi
-
-            if [ "$AGE_DAYS" -gt "$RETENTION_DAYS" ]; then
-              echo "删除过期缓存 Release（${AGE_DAYS} 天未使用）: $tag"
-              gh release delete "$tag" -R "$GITHUB_REPOSITORY" -y --cleanup-tag || true
-            else
-              echo "保留缓存 Release（${AGE_DAYS} 天未使用）: $tag"
-            fi
-          done <<< "$RELEASE_TAGS"
-
+            echo "deleting old cache release: $tag"
+            gh release delete "$tag" -R "$GITHUB_REPOSITORY" -y --cleanup-tag || true
+          done
           echo "===== 清理完毕 ====="
           exit 0
 
@@ -1380,6 +1135,3 @@ jobs:
           path: |
             /workdir/openwrt/logs/
             /workdir/openwrt/.config
-            /workdir/openwrt/build-task-timings.txt
-            /workdir/ccache.log
-            /tmp/openwrt-tracker.log
