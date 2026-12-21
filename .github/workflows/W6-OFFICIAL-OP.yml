@@ -606,6 +606,12 @@ jobs:
           echo "===== restore verify ====="
           du -sh staging_dir 2>/dev/null || true
           ls -d staging_dir/host* staging_dir/tool* 2>/dev/null | head -6 || true
+          # ===== 补丁③：hostpkg 缺 rust/go 的观察项 =====
+          # 只提示、不回滚：hostpkg 缺 rust/go 属于 feed 变更后的一次性现象，
+          # 本轮重编一次后 Save Toolchain 会自动补进缓存，不该触发 invalidate_release。
+          ls -d build_dir/hostpkg/rust-* build_dir/hostpkg/go-* 2>/dev/null \
+            || echo "::notice::hostpkg 中无 rust/go 构建目录，本轮 host 工具会重编一次（feed 变更后属预期）"
+          # ===== 补丁③ 结束 =====
           echo "===== verify done ====="
           rm -rf /tmp/tc
           exit 0
@@ -1020,6 +1026,18 @@ jobs:
             exit 0
           fi
           COMMIT="$(git rev-parse --short HEAD)"
+          # ===== 补丁①：Save Toolchain 开头的磁盘预检 =====
+          # 对齐 Save ccache 的做法：toolchain 缓存体积远大于 ccache，
+          # ENOSPC 是“建了 Release 却传不上去/传了残缺包”的头号原因，
+          # continue-on-error 会把失败吞掉，必须先量磁盘再打包。
+          FREE_MB="$(df -Pm /tmp | awk 'NR==2{print $4}')"
+          echo "free /tmp = ${FREE_MB}MB"
+          if [ "${FREE_MB:-0}" -lt 6000 ]; then
+            echo "::warning::剩余空间 ${FREE_MB}MB 不足，跳过 toolchain 打包，保留旧缓存"
+            rm -rf /tmp/cacheout
+            exit 1
+          fi
+          # ===== 补丁① 结束 =====
           HOST_CHANGED=false
           if [ "${TOOLCHAIN_EXISTS:-false}" != "true" ] || [ ! -e "$MARKER" ]; then
             HOST_CHANGED=true
@@ -1045,9 +1063,15 @@ jobs:
             exit 1
           fi
           pack toolchain "${TPATHS[@]}"
+          # ===== 补丁②：contents 校验补上 hostpkg =====
+          # 原来只查 staging_dir/host、build_dir/host、toolchain-*，
+          # hostpkg（rust/go 等 host 工具的所在）缺失根本发现不了，
+          # 正是这类“残缺但通过校验”的缓存让 rust host 每轮全量重编。
           if [ ! -f /tmp/cacheout/toolchain.contents ] || \
              ! grep -Eq '^staging_dir/host/?$' /tmp/cacheout/toolchain.contents || \
+             ! grep -Eq '^staging_dir/hostpkg/?' /tmp/cacheout/toolchain.contents || \
              ! grep -Eq '^build_dir/host/?' /tmp/cacheout/toolchain.contents || \
+             ! grep -Eq '^build_dir/hostpkg/?' /tmp/cacheout/toolchain.contents || \
              ! grep -Eq '^staging_dir/toolchain-[^/]+/?' /tmp/cacheout/toolchain.contents; then
             echo "::error::工具链归档内容不全（很可能是磁盘不足），本轮不回写缓存"
             rm -rf /tmp/cacheout
