@@ -106,9 +106,15 @@ jobs:
               cat /tmp/cache/toolchain.tar.gz-* | tar xzf - -C /workdir/openwrt/staging_dir
               echo "Core toolchain cache restored"
               if ls -d /workdir/openwrt/staging_dir/tool* >/dev/null 2>&1; then
-                sed -i 's/ $(tool.*\/stamp-compile)//;' Makefile
-                sed -i 's/ $(tool.*\/stamp-install)//;' Makefile
-                echo "Toolchain building skipped"
+                # ===== 补丁⑤：sed 前先确认依赖仍在，避免上游改版后补丁静默失效 =====
+                if grep -qE '\$\(tool[^)]*stamp-(compile|install)\)' Makefile; then
+                  sed -i 's/ $(tool.*\/stamp-compile)//;' Makefile
+                  sed -i 's/ $(tool.*\/stamp-install)//;' Makefile
+                  echo "Toolchain building skipped"
+                else
+                  echo "::warning::顶层 Makefile 未找到工具链 stamp 依赖，sed 补丁已过期，工具链将完整重编"
+                fi
+                # ===== 补丁⑤ 结束 =====
                 echo "TC_HIT=1" >> $GITHUB_ENV
               else
                 echo "staging_dir/tool* missing after restore, treating as miss"
@@ -224,19 +230,31 @@ jobs:
             echo "hostpkg sizes:"
             du -sh staging_dir/hostpkg build_dir/hostpkg 2>/dev/null || true
 
-            # 校验 rust-host 真实产物/stamp 是否存在
+            # ===== 补丁④：检出范围放宽 + 更完整的诊断输出 =====
+            # rustc/stamp 的实际落点可能随 rust feed 版本变化（staging_dir/host 或
+            # staging_dir/hostpkg、bin 或 usr/bin），检出过窄会把好缓存误判为缺货
+            # → 删除 → 每轮重编 → 每轮重存坏缓存的死循环。
             echo "rustc candidates:"
-            find staging_dir/hostpkg -maxdepth 3 -name 'rustc*' 2>/dev/null | head -5
+            find staging_dir/hostpkg staging_dir/host -maxdepth 4 -name 'rustc*' 2>/dev/null | head -5
+            echo "cargo candidates:"
+            find staging_dir/hostpkg staging_dir/host -maxdepth 4 -name 'cargo*' 2>/dev/null | head -5
             echo "rust build dir candidates:"
             find build_dir/hostpkg -maxdepth 1 -name 'rust*' 2>/dev/null | head -5
+            echo "rust stamps (hostpkg/host):"
+            ls staging_dir/hostpkg/stamp/ 2>/dev/null | grep -i rust | head -5
+            ls staging_dir/host/stamp/ 2>/dev/null | grep -i rust | head -5
 
             if [ -d staging_dir/hostpkg ] && [ -d build_dir/hostpkg ] \
-               && { find staging_dir/hostpkg -maxdepth 3 -name 'rustc*' 2>/dev/null | grep -q . \
+               && { find staging_dir/hostpkg staging_dir/host -maxdepth 4 -name 'rustc*' 2>/dev/null | grep -q . \
                     || find build_dir/hostpkg -maxdepth 1 -name 'rust*' 2>/dev/null | grep -q .; }; then
               echo "rust-host artifacts/stamps detected in restored hostpkg"
               echo "HOST_HIT=1" >> $GITHUB_ENV
+              # ===== 补丁③：恢复成功即打标记，供 Save 步骤做 HOST_DIRTY 检测 =====
+              # 标记放在 /workdir 根下，不会被 Normalize source mtimes 触碰
+              touch /workdir/.host_restore_marker
+              # ===== 补丁③ 结束 =====
             else
-              echo "WARNING: hostpkg restored but rust-host missing, will rebuild"
+              echo "::warning::hostpkg restored but rust-host missing, will rebuild（检出依据见上方诊断输出；若产物明明存在，请核对落点后调宽检出条件）"
               rm -rf staging_dir/hostpkg build_dir/hostpkg
               echo "HOST_CHANGED=1" >> $GITHUB_ENV
             fi
@@ -406,6 +424,21 @@ jobs:
             exit 0
           fi
 
+          # ===== 补丁①：打包前磁盘预检 =====
+          # Save 步是 continue-on-error，ENOSPC 导致的打包/上传失败会被整轮标绿吞掉：
+          # HOST_TAG release 不存在或残缺 → 之后每轮 Hostpkg cache miss →
+          # 每轮全量重编 rust host（50 分钟级），且 HOST_CHANGED=1 令其每轮重试保存、每轮失败。
+          # 必须先量磁盘，不足就明确放弃本轮保存并保留旧缓存。
+          FREE_MB="$(df -Pm /tmp | awk 'NR==2{print $4}')"
+          echo "free /tmp = ${FREE_MB}MB"
+          echo "[cache-disk] free /tmp = ${FREE_MB}MB" >> "$TIMING_FILE"
+          if [ "${FREE_MB:-0}" -lt 6000 ]; then
+            echo "::warning::剩余空间 ${FREE_MB}MB 不足，跳过本轮缓存打包，保留旧缓存"
+            rm -rf /tmp/cacheout
+            exit 0
+          fi
+          # ===== 补丁① 结束 =====
+
           CACHE_TAG="${CACHE_TAG:-${CACHE_PREFIX}-$(git rev-parse --short HEAD)}"
           HOST_TAG="${HOST_TAG:-}"
           TARGET_TAG="${TARGET_TAG:-}"
@@ -497,10 +530,24 @@ jobs:
             fi
           fi
 
-          # 2) Hostpkg/rust：HOST miss/HOST_CHANGED/Core toolchain miss 时保存
+          # ===== 补丁③：HOST_DIRTY 检测 =====
+          # 原条件只覆盖 HOST miss / HOST_CHANGED / TC miss：若 HOST 命中但本轮
+          # hostpkg 内容仍被改动（如 rust 因任何原因重编了一次），变化永远不会
+          # 回写缓存 → 下轮继续 miss。这里用 Restore 时打的 marker 做对比。
+          HOST_DIRTY=0
+          if [ "${HOST_HIT:-0}" = "1" ] && [ -f /workdir/.host_restore_marker ]; then
+            if find staging_dir/hostpkg build_dir/hostpkg -newer /workdir/.host_restore_marker -print -quit 2>/dev/null | grep -q .; then
+              HOST_DIRTY=1
+              echo "::notice::hostpkg 较恢复时点发生了变化 (HOST_DIRTY=1)，本轮回写 hostpkg 缓存"
+              echo "[cache-hostdirty] HOST_DIRTY=1" >> "$TIMING_FILE"
+            fi
+          fi
+          # ===== 补丁③ 结束 =====
+
+          # 2) Hostpkg/rust：HOST miss/HOST_CHANGED/HOST_DIRTY/Core toolchain miss 时保存
           if [ "$COMPILE_OK" = "success" ] \
-             && { [ "${HOST_HIT:-0}" != "1" ] || [ "${HOST_CHANGED:-0}" = "1" ] || [ "${TC_HIT:-0}" != "1" ]; }; then
-            echo "saving hostpkg cache (HOST_HIT=${HOST_HIT:-0} HOST_CHANGED=${HOST_CHANGED:-0} TC_HIT=${TC_HIT:-0})"
+             && { [ "${HOST_HIT:-0}" != "1" ] || [ "${HOST_CHANGED:-0}" = "1" ] || [ "${TC_HIT:-0}" != "1" ] || [ "$HOST_DIRTY" = "1" ]; }; then
+            echo "saving hostpkg cache (HOST_HIT=${HOST_HIT:-0} HOST_CHANGED=${HOST_CHANGED:-0} HOST_DIRTY=${HOST_DIRTY:-0} TC_HIT=${TC_HIT:-0})"
             echo "rustc before pack:"
             find staging_dir/hostpkg -maxdepth 3 -name 'rustc*' 2>/dev/null | head -5
             echo "rust build dir before pack:"
@@ -512,6 +559,36 @@ jobs:
               echo "no hostpkg dir to pack"
             fi
           fi
+
+          # ===== 补丁②：打包后内容自检，坏缓存不上传 =====
+          # 工具链归档必须含 toolchain-*/host 条目；hostpkg 归档必须含 rustc。
+          # 缺失即 ::error:: 并删除归档——保存失败绝不能静默，否则之后每轮都
+          # miss + 全量重编 rust host，而构建整体仍然标绿，问题极难定位。
+          if [ -f /tmp/cacheout/toolchain.tar.gz ]; then
+            tar -tzf /tmp/cacheout/toolchain.tar.gz > /tmp/tc_content.txt 2>/dev/null || true
+            if grep -qE '^toolchain-[^/]+/' /tmp/tc_content.txt && grep -qE '^host/' /tmp/tc_content.txt; then
+              echo "toolchain archive self-check OK"
+              echo "[cache-verify] toolchain.tar.gz: ok" >> "$TIMING_FILE"
+            else
+              echo "::error::toolchain archive 缺少 toolchain-*/host 条目，放弃上传"
+              echo "[cache-verify] toolchain.tar.gz: MISSING ENTRIES, aborted" >> "$TIMING_FILE"
+              rm -f /tmp/cacheout/toolchain.tar.gz
+            fi
+            rm -f /tmp/tc_content.txt
+          fi
+          if [ -f /tmp/cacheout/hostpkg.tar.gz ]; then
+            tar -tzf /tmp/cacheout/hostpkg.tar.gz > /tmp/host_content.txt 2>/dev/null || true
+            if grep -qE '/rustc($|-)' /tmp/host_content.txt || grep -qE '^build_dir/hostpkg/rust-' /tmp/host_content.txt; then
+              echo "hostpkg archive self-check OK: rustc present"
+              echo "[cache-verify] hostpkg.tar.gz: ok" >> "$TIMING_FILE"
+            else
+              echo "::error::hostpkg archive 缺少 rustc，放弃上传（否则下轮 rust host 必全量重编）"
+              echo "[cache-verify] hostpkg.tar.gz: MISSING rustc, aborted" >> "$TIMING_FILE"
+              rm -f /tmp/cacheout/hostpkg.tar.gz
+            fi
+            rm -f /tmp/host_content.txt
+          fi
+          # ===== 补丁② 结束 =====
 
           # 3) ccache 每轮保存
           if [ -d .ccache ]; then
