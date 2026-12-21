@@ -244,22 +244,14 @@ jobs:
 
           mkdir -p /tmp/cache
           if ! gh release view "$TARGET_TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 \
-             || ! gh release download "$TARGET_TAG" -R "$GITHUB_REPOSITORY" -D /tmp/cache \
-                  -p 'target.tar.zst-*' -p 'target.tar.gz-*' \
-             || { ! ls /tmp/cache/target.tar.zst-* >/dev/null 2>&1 && ! ls /tmp/cache/target.tar.gz-* >/dev/null 2>&1; }; then
+             || ! gh release download "$TARGET_TAG" -R "$GITHUB_REPOSITORY" -D /tmp/cache -p 'target.tar.gz-*' \
+             || ! ls /tmp/cache/target.tar.gz-* >/dev/null 2>&1; then
             echo "Target cache miss: build tree will be rebuilt (ccache will help)"
             rm -rf /tmp/cache
             exit 0
           fi
-          
-          EXT=zst
-          ls /tmp/cache/target.tar.zst-* >/dev/null 2>&1 || EXT=gz
-          echo "extracting target cache ($EXT)... $(date -u +%FT%TZ)"
-          if [ "$EXT" = zst ]; then
-            cat /tmp/cache/target.tar.zst-* | tar -I 'zstd -T0' -xf - -C /workdir/openwrt
-          else
-            cat /tmp/cache/target.tar.gz-* | tar xzf - -C /workdir/openwrt
-          fi
+
+          cat /tmp/cache/target.tar.gz-* | tar xzf - -C /workdir/openwrt
           rm -rf /tmp/cache
 
           if ! ls -d build_dir/target-* >/dev/null 2>&1 || ! ls -d build_dir/host* >/dev/null 2>&1 \
@@ -354,16 +346,27 @@ jobs:
           export FORCE_UNSAFE_CONFIGURE=1
           export MAKEFLAGS="-j$(($(nproc)+1))"
 
-          # ===== 诊断: make 输出留档 + 重跑步骤统计 =====
-          rc=0
-          make -j$(($(nproc)+1)) 2>&1 | tee /tmp/build.log || rc=$?
+          make -j$(($(nproc)+1))
+          rc=$?
+          if [ $rc -ne 0 ]; then
+            echo "parallel build failed (rc=$rc), retrying with -j1 V=s"
+            make -j1 V=s
+            rc=$?
+          fi
 
-          echo "===== 本轮实际重跑的构建步骤 TOP60 ====="
-          grep -oE 'make\[[0-9]+\] \S+/(prepare|configure|compile|install)' /tmp/build.log \
-            | sed -E 's/make\[[0-9]+\] //' | sort | uniq -c | sort -rn | head -60 || true
-          echo "===== 重跑 compile 总数: $(grep -cE 'make\[[0-9]+\] \S+/compile' /tmp/build.log || true) ====="
-          # ===== 诊断结束 =====
+          if [ $rc -eq 0 ]; then
+            echo "status=success" >> $GITHUB_OUTPUT
+            grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
+            [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> $GITHUB_ENV
+            echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
+          else
+            echo "status=failure" >> $GITHUB_OUTPUT
+            echo "compile failed (rc=$rc)"
+          fi
 
+          echo "===== ccache 编译统计 ====="
+          ccache -s
+          exit $rc
 
       - name: Upload build timing report
         if: always()
@@ -534,10 +537,8 @@ jobs:
               ( ls -d build_dir/host* build_dir/target-* staging_dir/target-* staging_dir/hostpkg tmp 2>/dev/null ) > /tmp/target_list
               if [ -s /tmp/target_list ]; then
                 echo "packing target tree... $(step_ts)"
-                trc=0
-                tar -cf - build_dir/host* build_dir/target-* staging_dir/target-* staging_dir/hostpkg tmp 2>/dev/null \
-                  | zstd -T0 -3 -o /tmp/cacheout/target.tar.zst || trc=$?
-                echo "/tmp/cacheout/target.tar.zst: $(du -h /tmp/cacheout/target.tar.zst | cut -f1) (packed, rc=$trc) at $(step_ts)"
+                pack_gz /tmp/cacheout/target.tar.gz -C /workdir/openwrt -T /tmp/target_list
+                push_assets "$TARGET_TAG" "OpenWrt build cache target tree (E8450)" /tmp/cacheout/target.tar.gz
               fi
             fi
           else
