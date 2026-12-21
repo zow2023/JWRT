@@ -368,6 +368,16 @@ jobs:
           ccache -s
           exit $rc
 
+
+      - name: Upload build timing report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-build-timing
+          path: /workdir/openwrt/build-task-timings.txt
+          if-no-files-found: warn
+          retention-days: 7
+
       # 11.5 保存构建缓存 (toolchain+ccache / dl / target → GitHub Release)
       #      单资产上限 2GiB, split 分卷后上传; 保存失败仅 warning 不影响构建结果
       #      toolchain 缓存只含 staging_dir/host + tool* (不含 hostpkg);
