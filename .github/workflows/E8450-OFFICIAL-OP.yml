@@ -18,7 +18,7 @@ on:
         required: false
         default: 'false'
 
-# 取消重复排队的旧任务，避免并发冲突与资源浪费（缓存写入是共享的，固定 group 全局串行）
+# 固定 workflow 串行排队，避免并发写缓存冲突
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
@@ -36,10 +36,9 @@ env:
   TZ: Asia/Shanghai
   DEBIAN_FRONTEND: noninteractive
   # ===== 缓存 Release 相关 =====
-  #   ${CACHE_PREFIX}-${TOOLCHAIN_HASH}        toolchain（核心 host tools + 目标工具链，不含 hostpkg）
-  #   ${CACHE_PREFIX}-dl                       dl 源码包
-  #   ${CACHE_PREFIX}-target-${TARGET_HASH}    构建树 build_dir + staging_dir/target-* + staging_dir/hostpkg + tmp
-  #                                            （hostpkg 随 target key 走，rust 等第三方 host 包更新才会重编）
+  #   ${CACHE_PREFIX}-${TOOLCHAIN_HASH}        toolchain（staging_dir/host + tool*）+ ccache
+  #   ${CACHE_PREFIX}-target-${TARGET_HASH}    build_dir + staging_dir/target-* + staging_dir/hostpkg（不含 tmp）
+  # 说明：不缓存 dl，避免第三方插件更新后旧源码包 hash 不匹配
   CACHE_PREFIX: openwrt-e8450-v25.12-cache-openwrt
 
 jobs:
@@ -81,9 +80,7 @@ jobs:
           git clone -b $REPO_BRANCH $REPO_URL openwrt
           ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
 
-      # 4. 恢复 toolchain + ccache + dl 缓存 (target 构建树在 .config 生成后再恢复)
-      #    key 组成: ${CACHE_PREFIX}-$(git log -n1 tools toolchain 的 hash)
-      #    注意: toolchain 缓存只含 staging_dir/host + tool*，不含 hostpkg —— hostpkg 跟随 target 缓存
+      # 4. 恢复 toolchain + ccache 缓存
       - name: Restore build cache (release)
         id: restore
         env:
@@ -101,9 +98,7 @@ jobs:
 
           if [ "${{ github.event.inputs.clean_cache }}" = "true" ]; then
             echo "clean_cache=true: skip restore, deleting cache releases"
-            for t in "$CACHE_TAG" "${CACHE_PREFIX}-dl"; do
-              gh release delete "$t" -R "$GITHUB_REPOSITORY" -y --cleanup-tag || true
-            done
+            gh release delete "$CACHE_TAG" -R "$GITHUB_REPOSITORY" -y --cleanup-tag || true
             gh release list -R "$GITHUB_REPOSITORY" -L 100 --json tagName -q '.[].tagName' 2>/dev/null \
               | grep "^${CACHE_PREFIX}-target-" | while read -r t; do
                   gh release delete "$t" -R "$GITHUB_REPOSITORY" -y --cleanup-tag || true
@@ -113,44 +108,42 @@ jobs:
 
           mkdir -p /tmp/cache
 
-          
-          if ! gh release view "$CACHE_TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then          
-              echo "Cache miss: release ${CACHE_TAG} not found, will build from scratch"          
+          if ! gh release view "$CACHE_TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+              echo "Cache miss: release ${CACHE_TAG} not found, will build from scratch"
           elif ! gh release download "$CACHE_TAG" -R "$GITHUB_REPOSITORY" \
-              -D /tmp/cache -p 'toolchain.tar.gz-*' -p 'ccache_topdir.tar.gz-*'; then          
-              echo "Cache miss: download failed, will build from scratch"          
-          elif ! ls /tmp/cache/toolchain.tar.gz-* >/dev/null 2>&1; then          
-              echo "Toolchain asset missing, treating as cache miss"          
+              -D /tmp/cache -p 'toolchain.tar.gz-*' -p 'ccache_topdir.tar.gz-*'; then
+              echo "Cache miss: download failed, will build from scratch"
+          elif ! ls /tmp/cache/toolchain.tar.gz-* >/dev/null 2>&1; then
+              echo "Toolchain asset missing, treating as cache miss"
           else
-          
-              mkdir -p /workdir/openwrt/staging_dir          
-              cat /tmp/cache/toolchain.tar.gz-* | tar xzf - -C /workdir/openwrt/staging_dir          
-              echo "Toolchain cache restored"          
-              if ls -d /workdir/openwrt/staging_dir/tool* >/dev/null 2>&1; then          
-                  sed -i 's/ $(tool.*\/stamp-compile)//;' Makefile          
-                  sed -i 's/ $(tool.*\/stamp-install)//;' Makefile          
-                  echo "Toolchain building skipped"          
-                  echo "TC_HIT=1" >> $GITHUB_ENV          
+              mkdir -p /workdir/openwrt/staging_dir
+              cat /tmp/cache/toolchain.tar.gz-* | tar xzf - -C /workdir/openwrt/staging_dir
+              echo "Toolchain cache restored"
+              if ls -d /workdir/openwrt/staging_dir/tool* >/dev/null 2>&1; then
+                  sed -i 's/ $(tool.*\/stamp-compile)//;' Makefile
+                  sed -i 's/ $(tool.*\/stamp-install)//;' Makefile
+                  echo "Toolchain building skipped"
+                  echo "TC_HIT=1" >> $GITHUB_ENV
               else
-          
-                  echo "staging_dir/tool* NOT restored, treating as cache miss, will build toolchain from scratch"          
-                  rm -rf /workdir/openwrt/staging_dir          
-              fi          
-          fi          
-          # ccache 独立恢复，不依赖 Toolchain 是否命中
-          if ls /tmp/cache/ccache_topdir.tar.gz-* >/dev/null 2>&1; then          
-              cat /tmp/cache/ccache_topdir.tar.gz-* | tar xzf - -C /workdir/openwrt          
+                  echo "staging_dir/tool* NOT restored, treating as cache miss, will build toolchain from scratch"
+                  rm -rf /workdir/openwrt/staging_dir
+              fi
+          fi
+
+          # ccache 独立恢复
+          if ls /tmp/cache/ccache_topdir.tar.gz-* >/dev/null 2>&1; then
+              cat /tmp/cache/ccache_topdir.tar.gz-* | tar xzf - -C /workdir/openwrt
               if [ -d /workdir/openwrt/.ccache ]; then
                   echo "ccache (openwrt/.ccache) restored: $(du -sh /workdir/openwrt/.ccache 2>/dev/null | cut -f1)"
               else
                   echo "WARNING: ccache archive extracted but .ccache directory missing"
-              fi          
-          else          
-              echo "ccache asset missing, treating as cache miss"          
-          fi          
+              fi
+          else
+              echo "ccache asset missing, treating as cache miss"
+          fi
+
           rm -rf /tmp/cache
           echo "===== restore done ====="
-
 
       # 5. 加载 E8450 自定义 Feeds
       - name: Load custom feeds
@@ -167,7 +160,7 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      # 7. 替换 Rust feed（修复 CI LLVM 构建问题）
+      # 7. 替换 Rust feed
       - name: Replace Rust feed with guaranteed CI LLVM
         run: |
           cd /workdir/openwrt
@@ -180,7 +173,7 @@ jobs:
           echo "rust feed HEAD: ${RUST_FEED_COMMIT}"
           ./scripts/feeds install -f rust
 
-      # 8. 加载 E8450 配置文件 (.config & diy-part-2.sh)
+      # 8. 加载 E8450 配置文件
       - name: Load custom configuration
         run: |
           [ -e files ] && mv files openwrt/files
@@ -208,10 +201,16 @@ jobs:
             done
           done
 
-      # 9.5 恢复构建树缓存 (build_dir + staging_dir/target-* + staging_dir/hostpkg + tmp)
-      #     key = 工具链 hash + feeds commit + diy 脚本/内核 config 补丁 + 剔除 CONFIG_PACKAGE_* 后的 .config
-      #     (增删第三方插件不改 target key，其余变更照常失效)
-      #     hostpkg(含 rust 等第三方 host 包的 stamp/产物) 随本缓存走，避免与 toolchain 缓存撕裂
+      # 9.5 清理旧 tmp 并生成最终 .config
+      #     不缓存 tmp，避免旧 .config-package.in / .packageinfo 残留导致 Kconfig 递归依赖
+      - name: Clean tmp and make defconfig
+        run: |
+          cd /workdir/openwrt
+          rm -rf tmp
+          make defconfig
+
+      # 9.6 恢复 target 构建树缓存（不含 tmp）
+      #     key = 工具链 hash + rust commit + feeds commits + feeds.conf + diy 脚本 + 内核 config + 剔除包选择后的 .config
       - name: Restore target build cache (release)
         id: restore_target
         env:
@@ -230,7 +229,7 @@ jobs:
               sha256sum feeds.conf.default 2>/dev/null
               sha256sum "$GITHUB_WORKSPACE/$DIY_P1_SH" "$GITHUB_WORKSPACE/$DIY_P2_SH" 2>/dev/null
               sha256sum target/linux/mediatek/config-6* 2>/dev/null
-              grep -v '^CONFIG_PACKAGE_' .config | sha256sum
+              grep -vE '^(# )?CONFIG_PACKAGE_' .config | sha256sum
             } | sha256sum | cut -c1-16
           )
           TARGET_TAG="${CACHE_PREFIX}-target-${TARGET_HASH}"
@@ -255,38 +254,37 @@ jobs:
           rm -rf /tmp/cache
 
           if ! ls -d build_dir/target-* >/dev/null 2>&1 || ! ls -d build_dir/host* >/dev/null 2>&1 \
-             || [ ! -f tmp/.build ] || ! ls -d staging_dir/target-* >/dev/null 2>&1 \
+             || ! ls -d staging_dir/target-* >/dev/null 2>&1 \
              || [ ! -d staging_dir/hostpkg ]; then
-            echo "Target restore incomplete (build_dir/target-*, build_dir/host*, tmp/.build, staging_dir/target-*, staging_dir/hostpkg), falling back to full build"
-            rm -rf build_dir staging_dir/target-* staging_dir/hostpkg tmp
+            echo "Target restore incomplete, falling back to full build"
+            rm -rf build_dir staging_dir/target-* staging_dir/hostpkg
             exit 0
           fi
 
           echo "Target build cache restored:"
-          du -sh build_dir staging_dir/target-* staging_dir/hostpkg tmp 2>/dev/null
+          du -sh build_dir staging_dir/target-* staging_dir/hostpkg 2>/dev/null
           TARGET_TREE_FP=$(find build_dir/host* build_dir/target-* staging_dir/target-* staging_dir/hostpkg -printf '%p\t%s\n' 2>/dev/null | sort | sha256sum | cut -c1-32)
           echo "TARGET_TREE_FP=${TARGET_TREE_FP}" >> $GITHUB_ENV
           echo "TARGET_HIT=1" >> $GITHUB_ENV
 
-      # 9.6 每次 restore 后统一归一化 mtime，保证 prepare/configure 戳 (含 find_md5) 跨轮一致
+      # 9.7 归一化源码 mtime，但排除构建树/缓存/临时目录
+      #     确保源码和 .config 比恢复出来的构建产物旧，避免无谓重编
       - name: Normalize source mtimes
         run: |
           cd /workdir/openwrt
-          find . \( -path ./.git -o -path ./.ccache \) -prune -o -exec touch -h -d '2020-01-01 00:00:00 UTC' {} +
-          echo "mtimes normalized"
+          find . \
+            \( -path ./.git -o -path ./.ccache -o -path ./build_dir \
+               -o -path ./staging_dir -o -path ./tmp -o -path ./dl -o -path ./bin \) -prune \
+            -o -exec touch -h -d '2020-01-01 00:00:00 UTC' {} +
+          echo "source mtimes normalized (build_dir/staging_dir/tmp/dl/bin excluded)"
 
-      # 10. 哈希校验 + 清除坏缓存重新下载
+      # 10. 下载源码包（不缓存 dl，每次全新下载，避免第三方 hash 变化冲突）
       - name: Download packages
         run: |
           cd openwrt
-          make defconfig
           mkdir -p dl
           find dl -size -1024c -exec rm -f {} \;
-          
-          # 全量下载 + 滚动资产哈希回填兜底:
-          # debug/snapshot/nightly 类滚动发布的资产会被上游重新上传(同名不同内容),
-          # 导致 feed 里的哈希过期, download.pl 报错且 die 后 unlink 是死代码 ——
-          # 检测到这种情况时, 用上游实际哈希回填 feed 并落盘新文件
+
           for i in 1 2 3 4 5; do
             if make download -j8 > /tmp/dl_check.log 2>&1; then
               echo "make download OK (round $i)"
@@ -323,21 +321,29 @@ jobs:
           find dl -size -1024c -exec rm -f {} \;
           find dl -exec touch -h -d "2020-01-01 00:00:00" {} +
 
-
-      # 11. 高效并发编译
+      # 11. 高效并发编译 + 生成 build-task-timings.txt
       - name: Compile firmware
         id: compile
         run: |
           set +e
-          cd openwrt
+          cd /workdir/openwrt
+
+          TIMING_FILE=/workdir/openwrt/build-task-timings.txt
+          {
+            echo "===== OpenWrt Build Task Timings ====="
+            echo "Start UTC: $(date -u +%FT%TZ)"
+            echo "TOOLCHAIN_HASH: ${TOOLCHAIN_HASH:-unknown}"
+            echo "CACHE_TAG: ${CACHE_TAG:-unknown}"
+            echo "TARGET_TAG: ${TARGET_TAG:-unknown}"
+            echo "TC_HIT: ${TC_HIT:-0}"
+            echo "TARGET_HIT: ${TARGET_HIT:-0}"
+            echo "TARGET_TREE_FP: ${TARGET_TREE_FP:-}"
+            echo "======================================"
+          } > "$TIMING_FILE"
 
           echo "===== ccache 配置 ====="
-          # 确认 CONFIG_CCACHE 在 defconfig 后仍存在 (否则 ccache 不参与编译)
-          grep -E '^CONFIG_DEVEL|^CONFIG_CCACHE' .config
-          # OpenWrt CONFIG_CCACHE 实际使用 $(TOPDIR)/.ccache, 统计/上限必须指向真实目录
+          grep -E '^CONFIG_DEVEL|^CONFIG_CCACHE' .config | tee -a "$TIMING_FILE"
           export CCACHE_DIR=/workdir/openwrt/.ccache
-          # 工具链从 tar 还原后 mtime 与构建时不同，默认 compiler_check=mtime 会让整批编译 miss；
-          # 改为按编译器内容判定，并把 __DATE__/__TIME__ 类宏视为可忽略
           export CCACHE_COMPILERCHECK=content
           export CCACHE_SLOPPINESS=time_macros
           ccache -M 8G
@@ -346,12 +352,19 @@ jobs:
           export FORCE_UNSAFE_CONFIGURE=1
           export MAKEFLAGS="-j$(($(nproc)+1))"
 
+          T0=$(date +%s)
           make -j$(($(nproc)+1))
           rc=$?
+          T1=$(date +%s)
+          echo "parallel make: rc=$rc duration=$((T1-T0))s" >> "$TIMING_FILE"
+
           if [ $rc -ne 0 ]; then
             echo "parallel build failed (rc=$rc), retrying with -j1 V=s"
+            T2=$(date +%s)
             make -j1 V=s
             rc=$?
+            T3=$(date +%s)
+            echo "serial retry: rc=$rc duration=$((T3-T2))s" >> "$TIMING_FILE"
           fi
 
           if [ $rc -eq 0 ]; then
@@ -365,22 +378,12 @@ jobs:
           fi
 
           echo "===== ccache 编译统计 ====="
-          ccache -s
+          ccache -s | tee -a "$TIMING_FILE"
+
+          echo "End UTC: $(date -u +%FT%TZ)" >> "$TIMING_FILE"
           exit $rc
 
-      - name: Upload build timing report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: openwrt-build-timing
-          path: /workdir/openwrt/build-task-timings.txt
-          if-no-files-found: warn
-          retention-days: 7
-
-      # 11.5 保存构建缓存 (toolchain+ccache / dl / target → GitHub Release)
-      #      单资产上限 2GiB, split 分卷后上传; 保存失败仅 warning 不影响构建结果
-      #      toolchain 缓存只含 staging_dir/host + tool* (不含 hostpkg);
-      #      hostpkg 随 target 缓存持久化，rust 等第三方 host 包更新后重编一次即可长期复用
+      # 11.5 保存构建缓存（不含 dl，不含 tmp）
       - name: Save build caches (release)
         if: ${{ !cancelled() }}
         continue-on-error: true
@@ -390,7 +393,10 @@ jobs:
         run: |
           set -uo pipefail
           cd /workdir/openwrt
-          
+
+          TIMING_FILE=/workdir/openwrt/build-task-timings.txt
+          [ -f "$TIMING_FILE" ] || echo "===== OpenWrt Build Task Timings =====" > "$TIMING_FILE"
+
           if [ "${{ github.event.inputs.clean_cache }}" = "true" ]; then
             echo "clean_cache=true: skip saving"; exit 0
           fi
@@ -398,40 +404,34 @@ jobs:
             echo "skip_saving=true: skip saving"; exit 0
           fi
 
-          
           CACHE_TAG="${CACHE_TAG:-${CACHE_PREFIX}-$(git rev-parse --short HEAD)}"
-          DL_TAG="${CACHE_PREFIX}-dl"
           TARGET_TAG="${TARGET_TAG:-}"
-          
+
           THREADS=$(nproc 2>/dev/null || echo 4)
           UPLOAD_JOBS=4
-          
+
           step_ts() { date -u +%FT%TZ; }
-          
+
           echo "Saving cache: CACHE_TAG=${CACHE_TAG} TARGET_TAG=${TARGET_TAG} compile=${COMPILE_OK} start=$(step_ts)"
-          
-          # 多线程快速压缩: 有 pigz 用 pigz(多线程), 否则回退 gzip -1(最快档)
-          # 输出仍是标准 gzip 格式 .tar.gz, 恢复端解压无需任何改动
+
           fast_gzip() {
             if command -v pigz >/dev/null 2>&1; then
-              pigz -p "$THREADS"
+              pigz -1 -p "$THREADS"
             else
               gzip -1
             fi
           }
-          
-          # 打包函数: tar -> fast_gzip -> 输出文件, 并打印耗时/大小
-          pack_gz() { # pack_gz <输出文件> <tar参数...>
+
+          pack_gz() {
             out="$1"; shift
             t0=$(date +%s)
             tar -cf - "$@" | fast_gzip > "$out"
             rc=$?
             t1=$(date +%s)
             echo "$out: $(du -h "$out" | cut -f1) (packed in $((t1-t0))s, rc=$rc) at $(step_ts)"
+            echo "[cache-pack] $(basename "$out"): size=$(du -h "$out" | cut -f1) duration=$((t1-t0))s rc=$rc" >> "$TIMING_FILE"
           }
-          
-          # 把文件按 1900M 分卷上传到 release: tag 存在则 --clobber 覆盖同名资产并删掉旧的多余分卷, 不存在则新建
-          # 用法: push_assets <tag> <title> <file>...
+
           push_assets() {
             tag="$1"; title="$2"; shift 2
             d=$(mktemp -d)
@@ -446,32 +446,28 @@ jobs:
               rm -rf "$d"
               return 0
             fi
-          
+
             echo "uploading $(ls "$d" | wc -l) part(s) -> ${tag} at $(step_ts)"
             ok=0
             if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              # 覆盖前先记录旧资产列表(用于清理孤儿分卷)
               mapfile -t old_assets < <(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' 2>/dev/null || true)
-              # 本轮新分卷的前缀集合
               mapfile -t new_prefs < <(ls "$d" | sed -E 's/-[0-9]{3}$//' | sort -u)
-          
+
               n=1
               while [ $n -le 3 ]; do
-                # 并行上传, 整批作为一次重试单位
                 if printf '%s\n' "$d"/* | xargs -P "$UPLOAD_JOBS" -I{} \
                      gh release upload "$tag" -R "$GITHUB_REPOSITORY" --clobber {}; then
                   ok=1; break
                 fi
                 echo "upload attempt $n failed for ${tag}"; n=$((n+1)); sleep 10
               done
-          
+
               if [ $ok = 1 ]; then
-                # 删除旧 Release 中"本轮不再存在"的孤儿分卷: 同前缀但不在新分卷里
                 for a in "${old_assets[@]}"; do
                   [ -n "$a" ] || continue
                   ap=$(printf '%s' "$a" | sed -E 's/-[0-9]{3}$//')
                   if [ -e "$d/$a" ]; then
-                    continue # 新上传里还有同名卷, 保留
+                    continue
                   fi
                   for p in "${new_prefs[@]}"; do
                     if [ "$ap" = "$p" ]; then
@@ -495,15 +491,17 @@ jobs:
             rm -rf "$d"
             if [ $ok = 1 ]; then
               echo "uploaded cache assets -> ${tag} done=$(step_ts)"
+              echo "[cache-upload] ${tag}: ok at $(step_ts)" >> "$TIMING_FILE"
             else
               echo "WARNING: failed to upload cache assets for ${tag}"
+              echo "[cache-upload] ${tag}: FAILED at $(step_ts)" >> "$TIMING_FILE"
             fi
             return 0
           }
-          
+
           rm -rf /tmp/cacheout && mkdir -p /tmp/cacheout
-          
-          # 1) toolchain 仅在未命中且编译成功时重传（只含 host + tool*，不含 hostpkg）；ccache 每轮都回写（编译失败也回写）
+
+          # 1) toolchain + ccache
           if [ "${TC_HIT:-0}" != "1" ] && [ "$COMPILE_OK" = "success" ]; then
             if compgen -G "staging_dir/tool*" > /dev/null; then
               ( cd staging_dir && ls -d host tool* 2>/dev/null ) > /tmp/tc_list
@@ -511,21 +509,20 @@ jobs:
               pack_gz /tmp/cacheout/toolchain.tar.gz -C staging_dir -T /tmp/tc_list
             fi
           fi
-          
+
           if [ -d .ccache ]; then
             echo "ccache dir size: $(du -sh .ccache 2>/dev/null | cut -f1)"
             echo "packing ccache... $(step_ts)"
             pack_gz /tmp/cacheout/ccache_topdir.tar.gz -C . .ccache
           fi
-          
+
           if ls /tmp/cacheout/* >/dev/null 2>&1; then
             push_assets "$CACHE_TAG" "OpenWrt build cache (E8450)" /tmp/cacheout/*
           else
             echo "no toolchain/ccache archive to upload (TC_HIT=${TC_HIT:-0}, compile=${COMPILE_OK})"
           fi
-          
-          
-          # 3) target 构建树: 编译成功且与恢复时相比有变化才回写（失败时保留上一份好缓存）
+
+          # 2) target 构建树（不含 tmp）
           if [ "$COMPILE_OK" = "success" ] && [ -n "${TARGET_TAG:-}" ]; then
             CUR_FP=""
             if [ "${TARGET_HIT:-0}" = "1" ]; then
@@ -533,8 +530,9 @@ jobs:
             fi
             if [ "${TARGET_HIT:-0}" = "1" ] && [ "$CUR_FP" = "${TARGET_TREE_FP:-}" ]; then
               echo "target build tree: unchanged since restore, skip upload"
+              echo "[cache-save] target tree unchanged, skip upload at $(step_ts)" >> "$TIMING_FILE"
             else
-              ( ls -d build_dir/host* build_dir/target-* staging_dir/target-* staging_dir/hostpkg tmp 2>/dev/null ) > /tmp/target_list
+              ( ls -d build_dir/host* build_dir/target-* staging_dir/target-* staging_dir/hostpkg 2>/dev/null ) > /tmp/target_list
               if [ -s /tmp/target_list ]; then
                 echo "packing target tree... $(step_ts)"
                 pack_gz /tmp/cacheout/target.tar.gz -C /workdir/openwrt -T /tmp/target_list
@@ -544,11 +542,10 @@ jobs:
           else
             echo "target build tree: skip save (compile=${COMPILE_OK})"
           fi
-          
+
           rm -rf /tmp/cacheout
-          
-          # --- 清理 7 天未被复用的旧缓存 Release (保留 7 天窗口以支持 branch 切换共存) ---
-          # 注意: 跳过本轮正在使用的三个缓存 tag, 避免误删仍命中的 toolchain/dl/target 缓存
+
+          # 清理 7 天未被复用的旧缓存 Release
           echo "===== 清理旧缓存 Release ====="
           gh release list -R "$GITHUB_REPOSITORY" -L 100 --json tagName,createdAt \
             | jq -r --arg p "${CACHE_PREFIX}-" \
@@ -567,7 +564,17 @@ jobs:
                 fi
               done
           echo "===== 清理完毕 $(step_ts) ====="
+          echo "Cache save end UTC: $(step_ts)" >> "$TIMING_FILE"
 
+      # 11.6 上传真正生成的 build-task-timings.txt
+      - name: Upload build timing report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-build-timing
+          path: /workdir/openwrt/build-task-timings.txt
+          if-no-files-found: error
+          retention-days: 7
 
       # 12. 整理固件产物
       - name: Organize files
