@@ -606,12 +606,23 @@ jobs:
           echo "===== restore verify ====="
           du -sh staging_dir 2>/dev/null || true
           ls -d staging_dir/host* staging_dir/tool* 2>/dev/null | head -6 || true
-          # ===== 补丁③：hostpkg 缺 rust/go 的观察项 =====
-          # 只提示、不回滚：hostpkg 缺 rust/go 属于 feed 变更后的一次性现象，
-          # 本轮重编一次后 Save Toolchain 会自动补进缓存，不该触发 invalidate_release。
-          ls -d build_dir/hostpkg/rust-* build_dir/hostpkg/go-* 2>/dev/null \
-            || echo "::notice::hostpkg 中无 rust/go 构建目录，本轮 host 工具会重编一次（feed 变更后属预期）"
-          # ===== 补丁③ 结束 =====
+          # ===== 补丁③v2：hostpkg rust 产物硬校验（确定性，不依赖 mtime 推断）=====
+          # rust feed 已 pinned（ecc8783…），恢复出的缓存理应包含其产物；
+          # 缺失说明旧缓存生成于 rust feed 之前。本轮必然重编 rust，
+          # 用显式标志 HOST_MISSING_RUST 告诉 Save 步骤必须回写——
+          # 不再依赖 find -newer 的间接推断（rust 重编即使不产生比 MARKER
+          # 新的文件也能触发回写）。修复点：go/rust 分开检查，通配不展开
+          # 时退出码非 0 导致的误报已消除。
+          ls -d build_dir/hostpkg/rust-* 2>/dev/null || true
+          ls -d build_dir/hostpkg/go-* 2>/dev/null || true
+          if ! find staging_dir/hostpkg staging_dir/host build_dir/hostpkg \
+                    -maxdepth 3 \( -name 'rustc*' -o -name 'rust-*' \) -print -quit 2>/dev/null | grep -q .; then
+            echo "::notice::恢复的工具链缓存缺少 rust host 产物，本轮将重编 rust，结束后回写缓存"
+            echo "HOST_MISSING_RUST=1" >> "$GITHUB_ENV"
+          else
+            echo "rust host 产物已随缓存恢复"
+          fi
+          # ===== 补丁③v2 结束 =====
           echo "===== verify done ====="
           rm -rf /tmp/tc
           exit 0
@@ -1041,6 +1052,10 @@ jobs:
           HOST_CHANGED=false
           if [ "${TOOLCHAIN_EXISTS:-false}" != "true" ] || [ ! -e "$MARKER" ]; then
             HOST_CHANGED=true
+          elif [ "${HOST_MISSING_RUST:-0}" = "1" ]; then
+            # 恢复时硬校验发现缓存缺 rust 产物：本轮重编后必须回写，确定性触发
+            HOST_CHANGED=true
+            echo "HOST_MISSING_RUST=1 → 强制回写工具链缓存"
           elif [ -n "$(find staging_dir/host staging_dir/hostpkg build_dir/host build_dir/hostpkg \
                      -newer "$MARKER" -print -quit 2>/dev/null)" ]; then
             HOST_CHANGED=true
@@ -1062,6 +1077,20 @@ jobs:
             rm -rf /tmp/cacheout
             exit 1
           fi
+          # ===== 补丁②v2：rust 产物存在性断言 =====
+          # rust feed 在本工作流中是固定替换的，正常编译完成后产物必然存在；
+          # 若不存在（rust host 编译失败被跳过、目录被意外清理），上传只会
+          # 用一份没有 rust 的归档覆盖旧缓存，让下一轮继续重编 rust。
+          # 所以这里硬性拒绝上传。
+          if ! find staging_dir/hostpkg staging_dir/host build_dir/hostpkg \
+                    -maxdepth 3 \( -name 'rustc*' -o -name 'rust-*' \) -print -quit 2>/dev/null | grep -q .; then
+            echo "::error::host 侧没有 rust 产物（rust host 未成功编出？），不上传以免覆盖缓存，下一轮继续自愈"
+            echo "rust 产物搜索结果："
+            find staging_dir/hostpkg staging_dir/host build_dir/hostpkg -maxdepth 3 -name '*rust*' 2>/dev/null | head -10 || true
+            rm -rf /tmp/cacheout
+            exit 1
+          fi
+          # ===== 补丁②v2 结束 =====
           pack toolchain "${TPATHS[@]}"
           # ===== 补丁②：contents 校验补上 hostpkg =====
           # 原来只查 staging_dir/host、build_dir/host、toolchain-*，
