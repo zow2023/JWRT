@@ -151,21 +151,47 @@ jobs:
           rm -rf /tmp/cache
 
           # dl 缓存 (独立 release, 固定 tag)
+          # v2 格式: dl_base.tar.gz-* 全量底包 + dl_inc_<RUN_ID>.* 增量 + dl_manifest.txt 权威清单
+          # 兼容旧版: 若只有旧格式 dl.tar.gz-* 也能恢复 (首次全量保存时会自动迁移)
           mkdir -p /tmp/cache
           DL_TAG="${CACHE_PREFIX}-dl"
           echo "DL_TAG=${DL_TAG}" >> $GITHUB_ENV
-          if gh release view "$DL_TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 \
-             && gh release download "$DL_TAG" -R "$GITHUB_REPOSITORY" -D /tmp/cache -p 'dl.tar.gz-*' \
-             && ls /tmp/cache/dl.tar.gz-* >/dev/null 2>&1; then
+          DL_RESTORED=0
+          if gh release view "$DL_TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release download "$DL_TAG" -R "$GITHUB_REPOSITORY" -D /tmp/cache \
+              -p 'dl_base.tar.gz-*' -p 'dl_inc_*.tar.gz-*' -p 'dl_inc_*.deleted.txt' \
+              -p 'dl_manifest.txt' -p 'dl.tar.gz-*' || true
+          fi
+          if ls /tmp/cache/dl_base.tar.gz-* >/dev/null 2>&1; then
+            cat /tmp/cache/dl_base.tar.gz-* | tar xzf - -C /workdir/openwrt
+            echo "dl base restored"
+            DL_RESTORED=1
+          elif ls /tmp/cache/dl.tar.gz-* >/dev/null 2>&1; then
             cat /tmp/cache/dl.tar.gz-* | tar xzf - -C /workdir/openwrt
+            echo "dl legacy cache restored"
+            DL_RESTORED=1
+          fi
+          # 按轮次(RUN_ID 升序)应用增量: 先解 tar, 再应用该轮删除列表
+          if [ "$DL_RESTORED" = "1" ]; then
+            for inc in $(ls /tmp/cache/dl_inc_*.tar.gz-* 2>/dev/null | sed -E 's/-[0-9]{3}$//' | sort -u); do
+              cat "$inc"-* | tar xzf - -C /workdir/openwrt
+              if [ -f "${inc%.tar.gz}.deleted.txt" ]; then
+                while IFS= read -r p; do
+                  [ -n "$p" ] && rm -f "/workdir/openwrt/$p"
+                done < "${inc%.tar.gz}.deleted.txt"
+              fi
+              echo "dl increment applied: $(basename "$inc")"
+            done
             echo "dl restored: $(du -sh /workdir/openwrt/dl 2>/dev/null | cut -f1)"
-            DL_TREE_FP=$(find dl -type f -printf '%p\t%s\n' 2>/dev/null | sort | sha256sum | cut -c1-32)
+          fi
+          if [ -f /tmp/cache/dl_manifest.txt ]; then
+            # 记录清单文件哈希, 供 save 步骤判断是否跳过上传
+            DL_TREE_FP=$(sha256sum /tmp/cache/dl_manifest.txt | cut -c1-32)
             echo "DL_TREE_FP=${DL_TREE_FP}" >> $GITHUB_ENV
-          else
-            echo "dl cache miss"
           fi
           rm -rf /tmp/cache
           echo "===== restore done ====="
+
 
       # 5. 加载 E8450 自定义 Feeds
       - name: Load custom feeds
@@ -290,15 +316,36 @@ jobs:
           find . \( -path ./.git -o -path ./.ccache \) -prune -o -exec touch -h -d '2020-01-01 00:00:00 UTC' {} +
           echo "mtimes normalized"
 
-      # 10. 预下载依赖包 (多线程下载 + 自动清理破坏包)
+      # 10. 哈希校验 + 清除坏缓存重新下载
       - name: Download packages
         run: |
           cd openwrt
           make defconfig
           mkdir -p dl
           find dl -size -1024c -exec rm -f {} \;
-          make download -j8
+          
+          # 带哈希校验的预下载:
+          # 缓存里的陈旧包 (同名文件、上游哈希已变) 会让 download.pl 报
+          #   "Hash of the local file <name> does not match" 后直接 die,
+          # 且官方源码里 die 之后的 unlink 是死代码, 坏文件不会被自动删除 ——
+          # 所以从日志提取坏文件、删掉并重试, 让其按最新哈希重新下载
+          for i in 1 2 3 4 5; do
+            if make download -j8 > /tmp/dl_check.log 2>&1; then
+              echo "make download OK (round $i)"
+              break
+            fi
+            BAD=$(sed -nE 's/.*Hash of the local file (.+) does not match.*/\1/p' /tmp/dl_check.log | sort -u)
+            if [ -z "$BAD" ]; then
+              echo "make download failed for non-hash reasons, log tail:"
+              tail -n 40 /tmp/dl_check.log
+              break
+            fi
+            echo "round $i: purging stale dl files (hash mismatch with latest upstream):"
+            printf '%s\n' "$BAD"
+            while IFS= read -r f; do rm -f "dl/$f"; done <<< "$BAD"
+          done
           find dl -size -1024c -exec rm -f {} \;
+
 
       # 11. 高效并发编译
       - name: Compile firmware
@@ -491,16 +538,76 @@ jobs:
             echo "no toolchain/ccache archive to upload (TC_HIT=${TC_HIT:-0}, compile=${COMPILE_OK})"
           fi
           
-          # 2) dl 有变化才回写
-          # 注意: 指纹算法与恢复步骤保持一致, 勿改动
+          # 2) dl 缓存: 增量回写 (不再整包重传)
+          #    新增/变更文件 -> dl_inc_<RUN_ID>.tar.gz (只含差异文件)
+          #    被删除文件   -> dl_inc_<RUN_ID>.deleted.txt
+          #    当前全量清单 -> dl_manifest.txt (--clobber 覆盖)
+          #    增量累计过多 -> 自动重建 dl_base 全量底包并清空历史增量
           if [ -d dl ]; then
-            DL_FP=$(find dl -type f -printf '%p\t%s\n' 2>/dev/null | sort | sha256sum | cut -c1-32)
-            if [ "$DL_FP" != "${DL_TREE_FP:-}" ]; then
-              echo "packing dl... $(step_ts)"
-              pack_gz /tmp/cacheout/dl.tar.gz -C /workdir/openwrt dl
-              push_assets "$DL_TAG" "OpenWrt build cache dl (E8450)" /tmp/cacheout/dl.tar.gz
+            M=/tmp/dl_manifest.txt
+            ( cd dl && find . -type f -print0 | sort -z | xargs -0 sha256sum ) | sed 's#  \./#  dl/#' > "$M"
+            CUR_FP=$(sha256sum "$M" | cut -c1-32)
+          
+            if [ "$CUR_FP" = "${DL_TREE_FP:-}" ]; then
+              echo "dl: unchanged (manifest hash match), skip upload"
             else
-              echo "dl: unchanged, skip upload"
+              mkdir -p /tmp/dlmeta
+              PREV=""
+              if gh release view "$DL_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+                 && gh release download "$DL_TAG" -R "$GITHUB_REPOSITORY" -D /tmp/dlmeta -p 'dl_manifest.txt' >/dev/null 2>&1 \
+                 && [ -s /tmp/dlmeta/dl_manifest.txt ]; then
+                PREV=/tmp/dlmeta/dl_manifest.txt
+              fi
+          
+              if [ -z "$PREV" ]; then
+                echo "dl: no previous manifest, building full base"
+                pack_gz /tmp/cacheout/dl_base.tar.gz -C /workdir/openwrt dl
+                push_assets "$DL_TAG" "OpenWrt build cache dl (E8450)" /tmp/cacheout/dl_base.tar.gz
+                # 迁移: 删除旧版单包格式的资产
+                gh release view "$DL_TAG" -R "$GITHUB_REPOSITORY" --json assets \
+                  | jq -r '.assets[].name | select(startswith("dl.tar.gz"))' \
+                  | while read -r a; do
+                      gh release delete-asset "$DL_TAG" "$a" -R "$GITHUB_REPOSITORY" -y || true
+                    done
+              else
+                # diff 出新增/变更/删除的文件
+                awk '{print $2" "$1}' "$M"    | sort > /tmp/dl_cur.ph
+                awk '{print $2" "$1}' "$PREV" | sort > /tmp/dl_prev.ph
+                join -j 1 /tmp/dl_cur.ph /tmp/dl_prev.ph | awk '$2!=$3{print $1}' > /tmp/dl_chg_paths
+                join -v 1 /tmp/dl_cur.ph /tmp/dl_prev.ph | awk '{print $1}' >> /tmp/dl_chg_paths
+                join -v 2 /tmp/dl_cur.ph /tmp/dl_prev.ph | awk '{print $1}' >  /tmp/dl_del_paths
+                sort -u -o /tmp/dl_chg_paths /tmp/dl_chg_paths
+          
+                ASSETS=$(gh release view "$DL_TAG" -R "$GITHUB_REPOSITORY" --json assets)
+                INC_COUNT=$(echo "$ASSETS" | jq '[.assets[].name | select(startswith("dl_inc_"))] | length')
+                INC_SIZE=$(echo "$ASSETS"  | jq '[.assets[]  | select(.name  | startswith("dl_inc_")) | .sizeInBytes] | add // 0')
+                BASE_SIZE=$(echo "$ASSETS" | jq '[.assets[]  | select(.name  | startswith("dl_base.tar.gz")) | .sizeInBytes] | add // 0')
+          
+                if [ "${INC_COUNT:-0}" -ge 20 ] || { [ "${BASE_SIZE:-0}" -gt 0 ] && [ "${INC_SIZE:-0}" -gt $((BASE_SIZE / 2)) ]; }; then
+                  # 增量膨胀过大 -> 重建全量 base 并清空历史增量
+                  echo "dl: increments bloated (${INC_COUNT} parts / ${INC_SIZE}B vs base ${BASE_SIZE}B), rebuilding base"
+                  pack_gz /tmp/cacheout/dl_base.tar.gz -C /workdir/openwrt dl
+                  push_assets "$DL_TAG" "OpenWrt build cache dl (E8450)" /tmp/cacheout/dl_base.tar.gz
+                  echo "$ASSETS" | jq -r '.assets[].name | select(startswith("dl_inc_"))' \
+                    | while read -r a; do
+                        gh release delete-asset "$DL_TAG" "$a" -R "$GITHUB_REPOSITORY" -y || true
+                      done
+                elif [ -s /tmp/dl_chg_paths ] || [ -s /tmp/dl_del_paths ]; then
+                  INC_ID="${GITHUB_RUN_ID:-$(date -u +%Y%m%d%H%M%S)}"
+                  if [ -s /tmp/dl_chg_paths ]; then
+                    echo "dl: uploading increment with $(wc -l < /tmp/dl_chg_paths) file(s)"
+                    pack_gz "/tmp/cacheout/dl_inc_${INC_ID}.tar.gz" -C /workdir/openwrt -T /tmp/dl_chg_paths
+                    push_assets "$DL_TAG" "OpenWrt build cache dl (E8450)" "/tmp/cacheout/dl_inc_${INC_ID}.tar.gz"
+                  fi
+                  cp /tmp/dl_del_paths "/tmp/cacheout/dl_inc_${INC_ID}.deleted.txt"
+                  gh release upload "$DL_TAG" -R "$GITHUB_REPOSITORY" --clobber "/tmp/cacheout/dl_inc_${INC_ID}.deleted.txt"
+                else
+                  echo "dl: no file-level changes, skip increment"
+                fi
+              fi
+          
+              # 权威清单始终覆盖上传 (小文件, 不分卷)
+              gh release upload "$DL_TAG" -R "$GITHUB_REPOSITORY" --clobber "$M"
             fi
           fi
           
