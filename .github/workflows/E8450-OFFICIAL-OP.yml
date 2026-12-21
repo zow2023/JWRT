@@ -149,47 +149,6 @@ jobs:
               echo "ccache asset missing, treating as cache miss"          
           fi          
           rm -rf /tmp/cache
-
-          # dl 缓存 (独立 release, 固定 tag)
-          # v2 格式: dl_base.tar.gz-* 全量底包 + dl_inc_<RUN_ID>.* 增量 + dl_manifest.txt 权威清单
-          # 兼容旧版: 若只有旧格式 dl.tar.gz-* 也能恢复 (首次全量保存时会自动迁移)
-          mkdir -p /tmp/cache
-          DL_TAG="${CACHE_PREFIX}-dl"
-          echo "DL_TAG=${DL_TAG}" >> $GITHUB_ENV
-          DL_RESTORED=0
-          if gh release view "$DL_TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release download "$DL_TAG" -R "$GITHUB_REPOSITORY" -D /tmp/cache \
-              -p 'dl_base.tar.gz-*' -p 'dl_inc_*.tar.gz-*' -p 'dl_inc_*.deleted.txt' \
-              -p 'dl_manifest.txt' -p 'dl.tar.gz-*' || true
-          fi
-          if ls /tmp/cache/dl_base.tar.gz-* >/dev/null 2>&1; then
-            cat /tmp/cache/dl_base.tar.gz-* | tar xzf - -C /workdir/openwrt
-            echo "dl base restored"
-            DL_RESTORED=1
-          elif ls /tmp/cache/dl.tar.gz-* >/dev/null 2>&1; then
-            cat /tmp/cache/dl.tar.gz-* | tar xzf - -C /workdir/openwrt
-            echo "dl legacy cache restored"
-            DL_RESTORED=1
-          fi
-          # 按轮次(RUN_ID 升序)应用增量: 先解 tar, 再应用该轮删除列表
-          if [ "$DL_RESTORED" = "1" ]; then
-            for inc in $(ls /tmp/cache/dl_inc_*.tar.gz-* 2>/dev/null | sed -E 's/-[0-9]{3}$//' | sort -u); do
-              cat "$inc"-* | tar xzf - -C /workdir/openwrt
-              if [ -f "${inc%.tar.gz}.deleted.txt" ]; then
-                while IFS= read -r p; do
-                  [ -n "$p" ] && rm -f "/workdir/openwrt/$p"
-                done < "${inc%.tar.gz}.deleted.txt"
-              fi
-              echo "dl increment applied: $(basename "$inc")"
-            done
-            echo "dl restored: $(du -sh /workdir/openwrt/dl 2>/dev/null | cut -f1)"
-          fi
-          if [ -f /tmp/cache/dl_manifest.txt ]; then
-            # 记录清单文件哈希, 供 save 步骤判断是否跳过上传
-            DL_TREE_FP=$(sha256sum /tmp/cache/dl_manifest.txt | cut -c1-32)
-            echo "DL_TREE_FP=${DL_TREE_FP}" >> $GITHUB_ENV
-          fi
-          rm -rf /tmp/cache
           echo "===== restore done ====="
 
 
@@ -324,25 +283,42 @@ jobs:
           mkdir -p dl
           find dl -size -1024c -exec rm -f {} \;
           
-          # 带哈希校验的预下载:
-          # 缓存里的陈旧包 (同名文件、上游哈希已变) 会让 download.pl 报
-          #   "Hash of the local file <name> does not match" 后直接 die,
-          # 且官方源码里 die 之后的 unlink 是死代码, 坏文件不会被自动删除 ——
-          # 所以从日志提取坏文件、删掉并重试, 让其按最新哈希重新下载
+          # 全量下载 + 滚动资产哈希回填兜底:
+          # debug/snapshot/nightly 类滚动发布的资产会被上游重新上传(同名不同内容),
+          # 导致 feed 里的哈希过期, download.pl 报错且 die 后 unlink 是死代码 ——
+          # 检测到这种情况时, 用上游实际哈希回填 feed 并落盘新文件
           for i in 1 2 3 4 5; do
             if make download -j8 > /tmp/dl_check.log 2>&1; then
               echo "make download OK (round $i)"
               break
             fi
-            BAD=$(sed -nE 's/.*Hash of the local file (.+) does not match.*/\1/p' /tmp/dl_check.log | sort -u)
-            if [ -z "$BAD" ]; then
-              echo "make download failed for non-hash reasons, log tail:"
-              tail -n 40 /tmp/dl_check.log
-              break
+            MISMATCH=$(sed -nE 's/.*Hash of the downloaded file does not match \(file: ([0-9a-f]{64}), requested: ([0-9a-f]{64})\).*/\1 \2/p' /tmp/dl_check.log | sort -u)
+            if [ -n "$MISMATCH" ]; then
+              echo "round $i: upstream asset hash differs from feed hash, patching feed:"
+              while read -r actual requested; do
+                LINE=$(grep -F "$requested" /tmp/dl_check.log | head -1)
+                FN=$(printf '%s' "$LINE" | sed -nE 's/.*"([^"]+\.(tar\.gz|tar\.xz|tar\.bz2|tar\.zst|zip))".*/\1/p')
+                URL=$(printf '%s' "$LINE" | grep -oE 'https://[^" ]+' | head -1)
+                case "$URL" in
+                  *debug*|*snapshot*|*nightly*) ;;
+                  *) echo "  skip (not a rolling asset): $FN"; continue ;;
+                esac
+                [ -n "$FN" ] && [ -n "$URL" ] || continue
+                echo "  $FN: requested=$requested actual=$actual"
+                if curl -fsSL "$URL/$FN" -o "dl/$FN" \
+                   && [ "$(sha256sum "dl/$FN" | cut -d' ' -f1)" = "$actual" ]; then
+                  grep -rlF "$requested" package feeds --include=Makefile 2>/dev/null \
+                    | while read -r f; do sed -i "s/$requested/$actual/g" "$f"; done
+                  echo "  feed hash patched -> $actual"
+                else
+                  echo "  WARNING: failed to fetch/verify $FN, package will fail at build"
+                fi
+              done <<< "$MISMATCH"
+              continue
             fi
-            echo "round $i: purging stale dl files (hash mismatch with latest upstream):"
-            printf '%s\n' "$BAD"
-            while IFS= read -r f; do rm -f "dl/$f"; done <<< "$BAD"
+            echo "make download failed for other reasons, log tail:"
+            tail -n 40 /tmp/dl_check.log
+            break
           done
           find dl -size -1024c -exec rm -f {} \;
 
@@ -538,78 +514,6 @@ jobs:
             echo "no toolchain/ccache archive to upload (TC_HIT=${TC_HIT:-0}, compile=${COMPILE_OK})"
           fi
           
-          # 2) dl 缓存: 增量回写 (不再整包重传)
-          #    新增/变更文件 -> dl_inc_<RUN_ID>.tar.gz (只含差异文件)
-          #    被删除文件   -> dl_inc_<RUN_ID>.deleted.txt
-          #    当前全量清单 -> dl_manifest.txt (--clobber 覆盖)
-          #    增量累计过多 -> 自动重建 dl_base 全量底包并清空历史增量
-          if [ -d dl ]; then
-            M=/tmp/dl_manifest.txt
-            ( cd dl && find . -type f -print0 | sort -z | xargs -0 sha256sum ) | sed 's#  \./#  dl/#' > "$M"
-            CUR_FP=$(sha256sum "$M" | cut -c1-32)
-          
-            if [ "$CUR_FP" = "${DL_TREE_FP:-}" ]; then
-              echo "dl: unchanged (manifest hash match), skip upload"
-            else
-              mkdir -p /tmp/dlmeta
-              PREV=""
-              if gh release view "$DL_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
-                 && gh release download "$DL_TAG" -R "$GITHUB_REPOSITORY" -D /tmp/dlmeta -p 'dl_manifest.txt' >/dev/null 2>&1 \
-                 && [ -s /tmp/dlmeta/dl_manifest.txt ]; then
-                PREV=/tmp/dlmeta/dl_manifest.txt
-              fi
-          
-              if [ -z "$PREV" ]; then
-                echo "dl: no previous manifest, building full base"
-                pack_gz /tmp/cacheout/dl_base.tar.gz -C /workdir/openwrt dl
-                push_assets "$DL_TAG" "OpenWrt build cache dl (E8450)" /tmp/cacheout/dl_base.tar.gz
-                # 迁移: 删除旧版单包格式的资产
-                gh release view "$DL_TAG" -R "$GITHUB_REPOSITORY" --json assets \
-                  | jq -r '.assets[].name | select(startswith("dl.tar.gz"))' \
-                  | while read -r a; do
-                      gh release delete-asset "$DL_TAG" "$a" -R "$GITHUB_REPOSITORY" -y || true
-                    done
-              else
-                # diff 出新增/变更/删除的文件
-                awk '{print $2" "$1}' "$M"    | sort > /tmp/dl_cur.ph
-                awk '{print $2" "$1}' "$PREV" | sort > /tmp/dl_prev.ph
-                join -j 1 /tmp/dl_cur.ph /tmp/dl_prev.ph | awk '$2!=$3{print $1}' > /tmp/dl_chg_paths
-                join -v 1 /tmp/dl_cur.ph /tmp/dl_prev.ph | awk '{print $1}' >> /tmp/dl_chg_paths
-                join -v 2 /tmp/dl_cur.ph /tmp/dl_prev.ph | awk '{print $1}' >  /tmp/dl_del_paths
-                sort -u -o /tmp/dl_chg_paths /tmp/dl_chg_paths
-          
-                ASSETS=$(gh release view "$DL_TAG" -R "$GITHUB_REPOSITORY" --json assets)
-                INC_COUNT=$(echo "$ASSETS" | jq '[.assets[].name | select(startswith("dl_inc_"))] | length')
-                INC_SIZE=$(echo "$ASSETS"  | jq '[.assets[]  | select(.name  | startswith("dl_inc_")) | .sizeInBytes] | add // 0')
-                BASE_SIZE=$(echo "$ASSETS" | jq '[.assets[]  | select(.name  | startswith("dl_base.tar.gz")) | .sizeInBytes] | add // 0')
-          
-                if [ "${INC_COUNT:-0}" -ge 20 ] || { [ "${BASE_SIZE:-0}" -gt 0 ] && [ "${INC_SIZE:-0}" -gt $((BASE_SIZE / 2)) ]; }; then
-                  # 增量膨胀过大 -> 重建全量 base 并清空历史增量
-                  echo "dl: increments bloated (${INC_COUNT} parts / ${INC_SIZE}B vs base ${BASE_SIZE}B), rebuilding base"
-                  pack_gz /tmp/cacheout/dl_base.tar.gz -C /workdir/openwrt dl
-                  push_assets "$DL_TAG" "OpenWrt build cache dl (E8450)" /tmp/cacheout/dl_base.tar.gz
-                  echo "$ASSETS" | jq -r '.assets[].name | select(startswith("dl_inc_"))' \
-                    | while read -r a; do
-                        gh release delete-asset "$DL_TAG" "$a" -R "$GITHUB_REPOSITORY" -y || true
-                      done
-                elif [ -s /tmp/dl_chg_paths ] || [ -s /tmp/dl_del_paths ]; then
-                  INC_ID="${GITHUB_RUN_ID:-$(date -u +%Y%m%d%H%M%S)}"
-                  if [ -s /tmp/dl_chg_paths ]; then
-                    echo "dl: uploading increment with $(wc -l < /tmp/dl_chg_paths) file(s)"
-                    pack_gz "/tmp/cacheout/dl_inc_${INC_ID}.tar.gz" -C /workdir/openwrt -T /tmp/dl_chg_paths
-                    push_assets "$DL_TAG" "OpenWrt build cache dl (E8450)" "/tmp/cacheout/dl_inc_${INC_ID}.tar.gz"
-                  fi
-                  cp /tmp/dl_del_paths "/tmp/cacheout/dl_inc_${INC_ID}.deleted.txt"
-                  gh release upload "$DL_TAG" -R "$GITHUB_REPOSITORY" --clobber "/tmp/cacheout/dl_inc_${INC_ID}.deleted.txt"
-                else
-                  echo "dl: no file-level changes, skip increment"
-                fi
-              fi
-          
-              # 权威清单始终覆盖上传 (小文件, 不分卷)
-              gh release upload "$DL_TAG" -R "$GITHUB_REPOSITORY" --clobber "$M"
-            fi
-          fi
           
           # 3) target 构建树: 编译成功且与恢复时相比有变化才回写（失败时保留上一份好缓存）
           if [ "$COMPILE_OK" = "success" ] && [ -n "${TARGET_TAG:-}" ]; then
@@ -641,7 +545,7 @@ jobs:
               '.[] | select(.tagName | startswith($p)) | [.createdAt, .tagName] | @tsv' \
             | while IFS=$'\t' read -r created old_tag; do
                 case "$old_tag" in
-                  "${CACHE_TAG:-}"|"${DL_TAG:-}"|"${TARGET_TAG:-}")
+                  "${CACHE_TAG:-}"|"${TARGET_TAG:-}")
                     echo "skip in-use cache release: $old_tag"
                     continue
                     ;;
