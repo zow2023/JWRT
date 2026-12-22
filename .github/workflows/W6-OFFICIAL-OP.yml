@@ -72,10 +72,29 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Optimize OpenWrt build environment (Enhanced)
+            # 步骤1: 缓存Apt下载的包
+      - name: Cache apt archives
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/apt/archives
+          key: apt-${{ runner.os }}-v1
+          restore-keys: |
+            apt-${{ runner.os }}-
+
+      # 步骤2: 缓存npm全局缓存
+      - name: Cache npm cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-v1
+
+      # 步骤3: 优化环境（替换您原来的步骤）
+      - name: Optimize OpenWrt build environment
         shell: bash
         env:
           DEBIAN_FRONTEND: noninteractive
+          # 关键修复：用环境变量设置npm缓存位置，绕开写系统配置文件的权限问题
+          npm_config_cache: ~/.npm
         run: |
           set -Eeuo pipefail
 
@@ -83,7 +102,7 @@ jobs:
           df -hT
           df -ih
 
-          # 1. Remove unnecessary preinstalled SDKs (保留原逻辑)
+          # 1. Remove unnecessary preinstalled SDKs
           echo "========== Free disk space =========="
           sudo rm -rf \
             /usr/share/dotnet \
@@ -95,17 +114,17 @@ jobs:
             /usr/local/share/boost \
             /usr/local/.ghcup
 
-          # 2. 缓存Apt包列表与下载的.deb文件（核心优化）
-          echo "========== Restoring Apt Cache =========="
-          # 定义缓存路径
-          APT_CACHE_DIR="$HOME/.cache/apt"
-          mkdir -p "$APT_CACHE_DIR/archives"
-          # 将缓存目录链接到系统Apt缓存位置，实现透明缓存
-          sudo ln -sfn "$APT_CACHE_DIR/archives" /var/cache/apt/archives
-          # 可选：链接包列表缓存
-          # sudo ln -sfn "$APT_CACHE_DIR/lists" /var/lib/apt/lists
+          # 2. 将缓存命中的.deb包恢复到系统Apt缓存目录
+          echo "========== Restore apt archives from cache =========="
+          APT_CACHE_DIR="$HOME/.cache/apt/archives"
+          if [ -d "$APT_CACHE_DIR" ] && ls "$APT_CACHE_DIR"/*.deb >/dev/null 2>&1; then
+            sudo cp -n "$APT_CACHE_DIR"/*.deb /var/cache/apt/archives/ 2>/dev/null || true
+            echo "Restored $(ls "$APT_CACHE_DIR"/*.deb | wc -l) .deb files from cache."
+          else
+            echo "No apt cache found, will download fresh."
+          fi
 
-          # 3. Install build dependencies (加入稳定性与缓存参数)
+          # 3. Install build dependencies (带网络稳定性参数)
           echo "========== Install build dependencies =========="
           packages=(
             ack asciidoc autoconf automake autopoint binutils bison build-essential bzip2
@@ -127,31 +146,26 @@ jobs:
             -o Acquire::https::Timeout=15 \
             "${packages[@]}"
 
-          # 4. 缓存npm全局包（如pnpm）
-          echo "========== Setup npm Cache =========="
-          NPM_CACHE_DIR="$HOME/.cache/npm-global"
-          mkdir -p "$NPM_CACHE_DIR"
-          npm config set cache "$NPM_CACHE_DIR" --global
+          # 4. 将本次新下载的.deb包保存到缓存目录，供下次运行使用
+          echo "========== Save apt archives to cache =========="
+          mkdir -p "$APT_CACHE_DIR"
+          cp -n /var/cache/apt/archives/*.deb "$APT_CACHE_DIR"/ 2>/dev/null || true
 
-          # 5. 安装pnpm (若已缓存则快速)
-          if ! command -v pnpm >/dev/null 2>&1; then
-            echo "Installing pnpm..."
-            sudo npm install -g pnpm
-          else
-            echo "pnpm already available (from cache)."
-          fi
+          # 5. 安装pnpm (npm缓存目录已通过环境变量设置，无需再写系统配置)
+          echo "========== Install pnpm =========="
+          sudo npm install -g pnpm
 
-          # 6. 设置时区 (保留原逻辑)
+          # 6. 设置时区
           sudo timedatectl set-timezone "${TZ:-Asia/Shanghai}"
 
-          # 7. Prepare workspace (保留原逻辑)
+          # 7. Prepare workspace
           echo "========== Prepare workspace =========="
           sudo install -d \
             -o "$USER" \
             -g "$(id -gn)" \
             /workdir
 
-          # 8. 最终磁盘状态 (保留原逻辑)
+          # 8. 最终磁盘状态
           echo "========== Final disk status =========="
           df -hT /workdir
           df -ih /workdir
