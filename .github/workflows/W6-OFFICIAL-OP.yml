@@ -424,6 +424,7 @@ jobs:
           git clone -q https://github.com/sbwml/packages_lang_rust.git feeds/packages/lang/rust
           git -C feeds/packages/lang/rust checkout -q ecc87835376d16ffdee37d1fc674189667f04c56
           rm -rf feeds/packages/lang/rust/.git
+          find feeds -mindepth 3 -type d -name .git -prune -exec rm -rf {} +
           echo "rust feed HEAD: $(git -C feeds/packages/lang/rust rev-parse HEAD)"
           ./scripts/feeds install -f rust
 
@@ -745,6 +746,7 @@ jobs:
             echo "::error::源码包下载失败"; exit 1
           }
           drop_bogus_dl
+          find dl -type f -exec touch -d "$SOURCE_MTIME" {} +
 
       - name: Compile the firmware
         id: compile
@@ -773,20 +775,6 @@ jobs:
           ccache -p | grep -Ei 'cache_dir|max_size|compiler_check|hash_dir|base_dir|sloppiness|compression' || true
           ccache -z
           export FORCE_UNSAFE_CONFIGURE=1
-
-                    # ===== stamp 失效诊断（临时）=====
-          RUST_STAMP=staging_dir/hostpkg/stamp/.rust_installed
-          echo "== stamp 自身 =="; ls -la --time-style=full-iso "$RUST_STAMP" 2>/dev/null
-          echo "== 比 stamp 新的源/feed 文件（前10）=="
-          find feeds/packages/lang/rust feeds/packages/lang/golang -newer "$RUST_STAMP" -print 2>/dev/null | head -10
-          echo "== 比 stamp 新的 dl 源码包（前10）=="
-          find dl -newer "$RUST_STAMP" -print 2>/dev/null | head -10
-          echo "== 比 stamp 新的 staging_dir/target-*/host 文件（前10）=="
-          find staging_dir/target-*/host -newer "$RUST_STAMP" -print 2>/dev/null | head -10
-          echo "== curl 的 prepared stamp vs 其依赖 =="
-          ls -la --time-style=full-iso build_dir/target-*/curl-*/.prepared* 2>/dev/null
-          find package/feeds/packages/curl feeds/packages/net/curl dl -newer build_dir/target-*/curl-*/.prepared* -print 2>/dev/null | head -10
-          # ===== 诊断结束 =====
 
           # ===== OpenWrt 子 make 任务耗时追踪 =====
           TRACK_FILE="/workdir/openwrt/build-task-timings.txt"
@@ -993,6 +981,7 @@ jobs:
           fi
 
           echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> "$GITHUB_ENV"
+          find dl -type f -exec touch -d "$SOURCE_MTIME" {} +
 
       - name: ccache diagnostics
         if: always()
@@ -1065,7 +1054,7 @@ jobs:
           cd /workdir/openwrt
           rm -rf /tmp/cacheout
           [ "$FAIL" = "0" ] || echo "::warning::ccache 上传失败，已有资产保留，下一轮会补传"
-
+          
       # 宿主侧真正变化才重传工具链，否则这一轮只滚 ccache
       - name: Save Toolchain (Release)
         if: steps.compile.outputs.status == 'success' && env.SKIP_SAVING != 'true'
