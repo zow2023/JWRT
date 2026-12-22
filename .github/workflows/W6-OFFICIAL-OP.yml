@@ -747,6 +747,20 @@ jobs:
           ccache -z
           export FORCE_UNSAFE_CONFIGURE=1
 
+                    # ===== stamp 失效诊断（临时）=====
+          RUST_STAMP=staging_dir/hostpkg/stamp/.rust_installed
+          echo "== stamp 自身 =="; ls -la --time-style=full-iso "$RUST_STAMP" 2>/dev/null
+          echo "== 比 stamp 新的源/feed 文件（前10）=="
+          find feeds/packages/lang/rust feeds/packages/lang/golang -newer "$RUST_STAMP" -print 2>/dev/null | head -10
+          echo "== 比 stamp 新的 dl 源码包（前10）=="
+          find dl -newer "$RUST_STAMP" -print 2>/dev/null | head -10
+          echo "== 比 stamp 新的 staging_dir/target-*/host 文件（前10）=="
+          find staging_dir/target-*/host -newer "$RUST_STAMP" -print 2>/dev/null | head -10
+          echo "== curl 的 prepared stamp vs 其依赖 =="
+          ls -la --time-style=full-iso build_dir/target-*/curl-*/.prepared* 2>/dev/null
+          find package/feeds/packages/curl feeds/packages/net/curl dl -newer build_dir/target-*/curl-*/.prepared* -print 2>/dev/null | head -10
+          # ===== 诊断结束 =====
+
           # ===== OpenWrt 子 make 任务耗时追踪 =====
           TRACK_FILE="/workdir/openwrt/build-task-timings.txt"
           TRACK_STOP="/tmp/openwrt-tracker-stop"
