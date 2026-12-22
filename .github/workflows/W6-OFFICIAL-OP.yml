@@ -134,8 +134,7 @@ jobs:
           # 等待磁盘清理完成
           t=$SECONDS
           if ! wait "$RM_PID"; then
-            log "磁盘清理失败"
-            exit 1
+            log "磁盘清理部分失败，继续"
           fi
           log_time "磁盘清理（等待部分）" "$t"
 
@@ -160,7 +159,8 @@ jobs:
             qemu-utils re2c rsync scons
             squashfs-tools subversion swig
             texinfo uglifyjs upx unzip wget
-            xmlto zlib1g-dev zstd
+            xmlto xsltproc zlib1g-dev zip zstd
+            dwarves file python3-setuptools
             ccache jq mergerfs rename
           )
 
@@ -454,8 +454,8 @@ jobs:
           rm -rf feeds/packages/lang/rust
           git clone -q https://github.com/sbwml/packages_lang_rust.git feeds/packages/lang/rust
           git -C feeds/packages/lang/rust checkout -q ecc87835376d16ffdee37d1fc674189667f04c56
-          rm -rf feeds/packages/lang/rust/.git
-          find feeds -mindepth 3 -type d -name .git -prune -exec rm -rf {} +
+          echo "rust feed HEAD: $(git -C feeds/packages/lang/rust rev-parse HEAD)"
+          # 这里保留 .git：FEEDS_HASH 要用它取 commit；喂给 find_md5 的 .git 在 Normalize 步统一删掉
           ./scripts/feeds install -f rust
 
       - name: Load custom configuration
@@ -680,9 +680,11 @@ jobs:
           # 旧版 find 搜 hostpkg/host 侧的 rustc*，永远搜不到真身，属于误报源。
           if [ -f staging_dir/hostpkg/stamp/.rust_installed ]; then
             echo "rust 安装印章已随工具链缓存恢复"
-          else
+          elif grep -qE '^CONFIG_PACKAGE_rust=[ym]' .config 2>/dev/null; then
             echo "::notice::工具链缓存缺 rust 印章，本轮将重编 rust，结束后回写缓存"
             echo "HOST_MISSING_RUST=1" >> "$GITHUB_ENV"
+          else
+            echo "rust 未启用，跳过 rust 印章检查"
           fi
           # ===== 补丁③v3 结束 =====
           # ===== 补丁③v2 结束 =====
@@ -752,6 +754,10 @@ jobs:
         working-directory: /workdir/openwrt
         run: |
           set -e
+          # 包目录下残留的 .git（sbwml rust、diy 脚本 clone 的 golang 等）每轮 clone 时间都不同，
+          # 而 OpenWrt 的 find_md5/timestamp.pl 会把包目录里所有文件（含隐藏文件）计入 stamp 哈希/时间戳，
+          # 不清掉会让对应 host/包每轮都判成需要重编。FEEDS_HASH 已在 Prepare cache keys 算完，这里删安全。
+          find feeds package -mindepth 3 -type d -name .git -prune -exec rm -rf {} + 2>/dev/null || true
           find . \( -name .git -o -path ./staging_dir -o -path ./build_dir -o -path ./bin \
                     -o -path ./tmp -o -path ./dl -o -path ./.ccache \) -prune \
                  -o -exec touch -h -d "$SOURCE_MTIME" {} +
@@ -776,6 +782,14 @@ jobs:
             echo "::error::源码包下载失败"; exit 1
           }
           drop_bogus_dl
+          # rust host 源码包必须在 touch 之前就位；若等到 make 编译时才下载，它的 mtime 会比
+          # 恢复出来的 .prepared_<hash> 新，Makefile 会把 rust build dir 整个删掉重编
+          if ! compgen -G 'dl/rustc-*-src.tar.xz' >/dev/null; then
+            echo "::notice::dl 缺 rust 源码包，单独下载"
+            make package/feeds/packages/rust/download || true
+            drop_bogus_dl
+          fi
+          ls -l --time-style=full-iso dl/rustc-*-src.tar.xz 2>/dev/null || echo "::warning::dl 里没有 rustc 源码包"
           find dl -type f -exec touch -d "$SOURCE_MTIME" {} +
 
       - name: Compile the firmware
@@ -805,6 +819,9 @@ jobs:
           ccache -p | grep -Ei 'cache_dir|max_size|compiler_check|hash_dir|base_dir|sloppiness|compression' || true
           ccache -z
           export FORCE_UNSAFE_CONFIGURE=1
+
+          # 恢复出来的 stamp 依赖 dl/<source> 的 mtime；再压一次，避免任何本步前新增的下载文件更“新”
+          find dl -type f -exec touch -d "$SOURCE_MTIME" {} +
 
           # ===== OpenWrt 子 make 任务耗时追踪 =====
           TRACK_FILE="/workdir/openwrt/build-task-timings.txt"
@@ -1033,6 +1050,7 @@ jobs:
 
       # 编译失败也要把 ccache 存回去：冷编译最容易挂在半路，丢掉编译器缓存等于下一轮从零开始。
       - name: Save ccache (Release)
+        id: save_ccache
         if: always() && steps.compile.outputs.started == 'true' && env.SKIP_SAVING != 'true'
         continue-on-error: true
         env:
@@ -1087,6 +1105,7 @@ jobs:
           
       # 宿主侧真正变化才重传工具链，否则这一轮只滚 ccache
       - name: Save Toolchain (Release)
+        id: save_toolchain
         if: steps.compile.outputs.status == 'success' && env.SKIP_SAVING != 'true'
         continue-on-error: true
         env:
@@ -1122,6 +1141,7 @@ jobs:
             HOST_CHANGED=true
             echo "HOST_MISSING_RUST=1 → 强制回写工具链缓存"
           elif [ -n "$(find staging_dir/host staging_dir/hostpkg build_dir/host build_dir/hostpkg \
+                     staging_dir/target-*/host build_dir/target-*/host \
                      -newer "$MARKER" -print -quit 2>/dev/null)" ]; then
             HOST_CHANGED=true
           fi
@@ -1153,14 +1173,18 @@ jobs:
           # 旧断言只搜 hostpkg/host 侧，二进制永远找不到 → 误判 → 缓存永不回写。
           RUST_STAMP=staging_dir/hostpkg/stamp/.rust_installed
           RUST_BIN="$(ls staging_dir/target-*/host/bin/rustc 2>/dev/null | head -1)"
-          if [ ! -f "$RUST_STAMP" ] || [ -z "$RUST_BIN" ]; then
-            echo "::error::rust 产物不完整 (stamp=$( [ -f "$RUST_STAMP" ] && echo ok || echo missing ), bin=${RUST_BIN:-missing})，不上传以免覆盖缓存，下一轮继续自愈"
-            echo "staging_dir/target-*/host/bin 内容："
-            ls staging_dir/target-*/host/bin/ 2>/dev/null | head -10 || true
-            rm -rf /tmp/cacheout
-            exit 1
+          if [ -f "$RUST_STAMP" ] || grep -qE '^CONFIG_PACKAGE_rust=[ym]' .config 2>/dev/null; then
+            if [ ! -f "$RUST_STAMP" ] || [ -z "$RUST_BIN" ]; then
+              echo "::error::rust 产物不完整 (stamp=$( [ -f "$RUST_STAMP" ] && echo ok || echo missing ), bin=${RUST_BIN:-missing})，不上传以免覆盖缓存，下一轮继续自愈"
+              echo "staging_dir/target-*/host/bin 内容："
+              ls staging_dir/target-*/host/bin/ 2>/dev/null | head -10 || true
+              rm -rf /tmp/cacheout
+              exit 1
+            fi
+            echo "rust 产物确认: $RUST_BIN"
+          else
+            echo "rust 未启用且无 rust 印章，跳过 rust 产物断言"
           fi
-          echo "rust 产物确认: $RUST_BIN"
           # ===== 补丁②v3 结束 =====
           pack toolchain "${TPATHS[@]}"
           # ===== 补丁②：contents 校验补上 hostpkg =====
@@ -1185,6 +1209,7 @@ jobs:
           rm -rf /tmp/cacheout
 
       - name: Save target build (Release)
+        id: save_target
         # 恢复过（BUILD_EXISTS=true）且这一轮没有新编东西时才跳过重传，判断放在下面用目录大小比
         if: steps.compile.outputs.status == 'success' && env.CACHE_BUILD_DIR == 'true' && env.SKIP_SAVING != 'true'
         continue-on-error: true
@@ -1231,7 +1256,7 @@ jobs:
 
       # 只保留本轮真正用到的三个缓存 Release；上一轮的 target 缓存（tag 不同）直接删掉
       - name: Cleanup stale cache releases
-        if: always() && env.SKIP_SAVING != 'true' && steps.compile.outputs.status == 'success'
+        if: always() && env.SKIP_SAVING != 'true' && steps.compile.outputs.status == 'success' && steps.save_ccache.outcome != 'failure' && steps.save_toolchain.outcome != 'failure' && steps.save_target.outcome != 'failure'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
