@@ -84,11 +84,13 @@ jobs:
       - name: Load custom feeds
         run: |
           set -e
-          if [ ! -e "$FEEDS_CONF" ]; then
-            echo "::error::找不到 $FEEDS_CONF，拒绝用上游默认 feeds 继续"
-            exit 1
+          if [ -e "$FEEDS_CONF" ]; then
+            mv "$FEEDS_CONF" openwrt/feeds.conf.default
+            echo "使用仓库自定义 feeds: $FEEDS_CONF"
+          else
+            # 这个仓库没有 E8450/feeds.conf.default，按原逻辑直接用上游分支自带的 feeds.conf.default
+            echo "::notice::$FEEDS_CONF 不存在，使用上游分支自带的 feeds.conf.default"
           fi
-          mv "$FEEDS_CONF" openwrt/feeds.conf.default
           chmod +x "$DIY_P1_SH"
           cd openwrt
           "$GITHUB_WORKSPACE/$DIY_P1_SH"
@@ -123,12 +125,14 @@ jobs:
       - name: Load custom configuration
         run: |
           set -e
-          if [ ! -e "$CONFIG_FILE" ]; then
-            echo "::error::找不到 $CONFIG_FILE，拒绝用默认 .config 继续"
-            exit 1
-          fi
           if [ -e files ]; then mv files openwrt/files; fi
-          mv "$CONFIG_FILE" openwrt/.config
+          if [ -e "$CONFIG_FILE" ]; then
+            mv "$CONFIG_FILE" openwrt/.config
+            echo "使用仓库自定义 .config: $CONFIG_FILE"
+          else
+            # 保持原逻辑：没有自定义 .config 时由 make defconfig 生成默认配置
+            echo "::warning::$CONFIG_FILE 不存在，将使用 make defconfig 生成的默认 .config"
+          fi
           chmod +x "$DIY_P2_SH"
           cd openwrt
           "$GITHUB_WORKSPACE/$DIY_P2_SH"
