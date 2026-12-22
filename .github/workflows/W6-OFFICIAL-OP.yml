@@ -307,7 +307,15 @@ jobs:
 
             echo "准备上传 ${pref} 分卷：${#files[@]} 个"
             printf '  %s\n' "${files[@]}"
-            until gh release upload "$tag" -R "$GITHUB_REPOSITORY" --clobber "${files[@]}"; do
+            upload_parts() {
+              if [ "${#files[@]}" -eq 1 ]; then
+                gh release upload "$tag" -R "$GITHUB_REPOSITORY" --clobber "${files[0]}"
+              else
+                printf '%s\n' "${files[@]}" \
+                  | xargs -P 4 -I{} gh release upload "$tag" -R "$GITHUB_REPOSITORY" --clobber {}
+              fi
+            }
+            until upload_parts; do
               if [ "$n" -ge 3 ]; then
                 echo "::warning::${pref} 上传失败（已重试 3 次）"
                 gh release view "$tag" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' || true
@@ -390,6 +398,24 @@ jobs:
               echo "::warning::${out} 归档校验失败, 丢弃"
               rm -f "/tmp/cacheout/${out}.tar.zst" "/tmp/cacheout/${out}.contents"
             fi
+          }
+
+          # target 专用：直接 tar | zstd | split 流式分卷。
+          # 原来的 pack+split 会写一遍 ~7G 压缩包、再整包解压 tar -tf 校验、再读一遍分卷，
+          # 对 27G 的 target 树是 2~3 次无谓的全量 IO；tar/zstd/split 的退出码已足够发现打包失败，
+          # 解压端还有 tar 退出码兜底。
+          pack_stream() {
+            local out="$1"; shift
+            [ $# -gt 0 ] || return 1
+            rm -f "/tmp/cacheout/${out}.tar.zst-"*
+            tar -cf - "$@" | zstd -T0 -1 | split -b 1900M -d -a 3 - "/tmp/cacheout/${out}.tar.zst-"
+            local ps=("${PIPESTATUS[@]}")
+            if [ "${ps[0]:-1}" -ne 0 ] || [ "${ps[1]:-1}" -ne 0 ] || [ "${ps[2]:-1}" -ne 0 ]; then
+              echo "::error::${out} 流式打包失败 (tar=${ps[0]:-?} zstd=${ps[1]:-?} split=${ps[2]:-?})"
+              rm -f "/tmp/cacheout/${out}.tar.zst-"*
+              return 1
+            fi
+            echo "${out} archive: $(du -ch "/tmp/cacheout/${out}.tar.zst-"* 2>/dev/null | tail -1 | cut -f1) / $(ls -1 "/tmp/cacheout/${out}.tar.zst-"* | wc -l) parts"
           }
 
           # 分卷（Release 单文件上限 2GiB），分完删掉源包与清单
@@ -1240,14 +1266,12 @@ jobs:
           for p in "${CAND[@]}"; do [ -e "$p" ] && TP+=("$p"); done
           if [ ${#TP[@]} -eq 0 ]; then echo "::notice::无可缓存的 target 目录"; exit 0; fi
           rm -rf /tmp/cacheout && mkdir -p /tmp/cacheout
-          pack target "${TP[@]}"
-          if [ ! -f /tmp/cacheout/target.contents ]; then
-            echo "::warning::target 归档不可用，不发布"; rm -rf /tmp/cacheout; exit 0
+          if ! pack_stream target "${TP[@]}"; then
+            echo "::warning::target 流式打包失败，不发布"; rm -rf /tmp/cacheout; exit 0
           fi
-          if ! grep -Eq '^staging_dir/target-[^/]+/?' /tmp/cacheout/target.contents; then
-            echo "::warning::target 归档缺 staging_dir/target-*，不发布"; rm -rf /tmp/cacheout; exit 0
+          if ! compgen -G '/tmp/cacheout/target.tar.zst-*' >/dev/null; then
+            echo "::warning::target 没有生成分卷，不发布"; rm -rf /tmp/cacheout; exit 0
           fi
-          split_archives /tmp/cacheout
           cd /tmp/cacheout
           publish_prefix "$BUILD_TAG" target "OpenWrt target build cache (W6-OFFICIAL)" \
             "tag=${BUILD_TAG} feeds=${FEEDS_HASH} epoch=${CACHE_EPOCH} date=$(date -u +%FT%TZ)" || true
