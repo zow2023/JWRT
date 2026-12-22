@@ -72,18 +72,18 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Optimize OpenWrt build environment
+      - name: Optimize OpenWrt build environment (Enhanced)
         shell: bash
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
           set -Eeuo pipefail
-      
+
           echo "========== Initial disk status =========="
           df -hT
           df -ih
-      
-          # 1. Remove unnecessary preinstalled SDKs
+
+          # 1. Remove unnecessary preinstalled SDKs (保留原逻辑)
           echo "========== Free disk space =========="
           sudo rm -rf \
             /usr/share/dotnet \
@@ -94,55 +94,68 @@ jobs:
             /opt/az \
             /usr/local/share/boost \
             /usr/local/.ghcup
-      
-          # 2. Install build dependencies
+
+          # 2. 缓存Apt包列表与下载的.deb文件（核心优化）
+          echo "========== Restoring Apt Cache =========="
+          # 定义缓存路径
+          APT_CACHE_DIR="$HOME/.cache/apt"
+          mkdir -p "$APT_CACHE_DIR/archives"
+          # 将缓存目录链接到系统Apt缓存位置，实现透明缓存
+          sudo ln -sfn "$APT_CACHE_DIR/archives" /var/cache/apt/archives
+          # 可选：链接包列表缓存
+          # sudo ln -sfn "$APT_CACHE_DIR/lists" /var/lib/apt/lists
+
+          # 3. Install build dependencies (加入稳定性与缓存参数)
           echo "========== Install build dependencies =========="
           packages=(
-            ack asciidoc autoconf automake autopoint
-            binutils bison build-essential bzip2
-            clang cmake cpio curl device-tree-compiler
-            flex gawk gettext gcc-multilib g++-multilib
-            git gnutls-dev gperf help2man
-            intltool lib32gcc-s1 libc6-dev-i386
-            libelf-dev libglib2.0-dev libgmp3-dev
-            libltdl-dev libmpc-dev libmpfr-dev
-            libncurses-dev libpython3-dev libreadline-dev
-            libssl-dev libtool libyaml-dev libz-dev
-            lld llvm msmtp ninja-build npm                      
-            p7zip p7zip-full patch pkgconf
-            python3 python3-pip python3-ply
-            python3-docutils python3-pyelftools
-            qemu-utils re2c rsync scons
-            squashfs-tools subversion swig
-            texinfo uglifyjs upx unzip wget
-            xmlto zlib1g-dev zstd
-            ccache jq mergerfs rename
+            ack asciidoc autoconf automake autopoint binutils bison build-essential bzip2
+            clang cmake cpio curl device-tree-compiler flex gawk gettext gcc-multilib g++-multilib
+            git gnutls-dev gperf help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev
+            libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev
+            libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev libz-dev
+            lld llvm msmtp ninja-build npm p7zip p7zip-full patch pkgconf python3
+            python3-pip python3-ply python3-docutils python3-pyelftools qemu-utils re2c
+            rsync scons squashfs-tools subversion swig texinfo uglifyjs upx unzip wget
+            xmlto zlib1g-dev zstd ccache jq mergerfs rename
           )
-      
           sudo apt-get update -qq
           sudo apt-get install -y \
             --no-install-recommends \
+            --no-install-suggests \
+            -o Acquire::Retries=3 \
+            -o Acquire::http::Timeout=15 \
+            -o Acquire::https::Timeout=15 \
             "${packages[@]}"
-      
-          sudo npm install -g pnpm
-      
+
+          # 4. 缓存npm全局包（如pnpm）
+          echo "========== Setup npm Cache =========="
+          NPM_CACHE_DIR="$HOME/.cache/npm-global"
+          mkdir -p "$NPM_CACHE_DIR"
+          npm config set cache "$NPM_CACHE_DIR" --global
+
+          # 5. 安装pnpm (若已缓存则快速)
+          if ! command -v pnpm >/dev/null 2>&1; then
+            echo "Installing pnpm..."
+            sudo npm install -g pnpm
+          else
+            echo "pnpm already available (from cache)."
+          fi
+
+          # 6. 设置时区 (保留原逻辑)
           sudo timedatectl set-timezone "${TZ:-Asia/Shanghai}"
-      
+
+          # 7. Prepare workspace (保留原逻辑)
           echo "========== Prepare workspace =========="
           sudo install -d \
             -o "$USER" \
             -g "$(id -gn)" \
             /workdir
-      
-          # 清理 apt 缓存（如 diy 脚本无后续 apt 操作时安全；有则跳过这段）
-          # sudo -E apt-get -qq autoremove --purge
-          # sudo -E apt-get -qq clean
-          # sudo rm -rf /var/lib/apt/lists/*
-      
-          # 最终磁盘状态
+
+          # 8. 最终磁盘状态 (保留原逻辑)
           echo "========== Final disk status =========="
           df -hT /workdir
           df -ih /workdir
+
 
       # 缓存 Release 的共用函数：不先删后建、坏包丢弃、空壳自愈、按最后使用时间记账
       - name: Write cache helper library
