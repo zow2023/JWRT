@@ -235,18 +235,19 @@ jobs:
             # staging_dir/hostpkg、bin 或 usr/bin），检出过窄会把好缓存误判为缺货
             # → 删除 → 每轮重编 → 每轮重存坏缓存的死循环。
             echo "rustc candidates:"
-            find staging_dir/hostpkg staging_dir/host -maxdepth 4 -name 'rustc*' 2>/dev/null | head -5
+            find staging_dir/hostpkg staging_dir/host build_dir/host -maxdepth 5 -name 'rustc*' 2>/dev/null | head -5
             echo "cargo candidates:"
-            find staging_dir/hostpkg staging_dir/host -maxdepth 4 -name 'cargo*' 2>/dev/null | head -5
+            find staging_dir/hostpkg staging_dir/host build_dir/host -maxdepth 5 -name 'cargo*' 2>/dev/null | head -5
             echo "rust build dir candidates:"
-            find build_dir/hostpkg -maxdepth 1 -name 'rust*' 2>/dev/null | head -5
+            find build_dir/hostpkg build_dir/host -maxdepth 5 -name 'rust*' 2>/dev/null | head -10
             echo "rust stamps (hostpkg/host):"
             ls staging_dir/hostpkg/stamp/ 2>/dev/null | grep -i rust | head -5
             ls staging_dir/host/stamp/ 2>/dev/null | grep -i rust | head -5
+            find build_dir/host -maxdepth 5 -iname '*rust*' 2>/dev/null | head -10
 
             if [ -d staging_dir/hostpkg ] && [ -d build_dir/hostpkg ] \
                && { find staging_dir/hostpkg staging_dir/host -maxdepth 4 -name 'rustc*' 2>/dev/null | grep -q . \
-                    || find build_dir/hostpkg -maxdepth 1 -name 'rust*' 2>/dev/null | grep -q .; }; then
+                    || find build_dir/hostpkg build_dir/host -maxdepth 5 \( -name 'rustc*' -o -name 'rust-*' \) 2>/dev/null | grep -q .; }; then
               echo "rust-host artifacts/stamps detected in restored hostpkg"
               echo "HOST_HIT=1" >> $GITHUB_ENV
               # ===== 补丁③：恢复成功即打标记，供 Save 步骤做 HOST_DIRTY 检测 =====
@@ -256,6 +257,7 @@ jobs:
             else
               echo "::warning::hostpkg restored but rust-host missing, will rebuild（检出依据见上方诊断输出；若产物明明存在，请核对落点后调宽检出条件）"
               rm -rf staging_dir/hostpkg build_dir/hostpkg
+              find build_dir/host -maxdepth 2 \( -name 'rust-*' -o -name 'rustc*' \) -exec rm -rf {} + 2>/dev/null || true
               echo "HOST_CHANGED=1" >> $GITHUB_ENV
             fi
           else
@@ -536,7 +538,7 @@ jobs:
           # 回写缓存 → 下轮继续 miss。这里用 Restore 时打的 marker 做对比。
           HOST_DIRTY=0
           if [ "${HOST_HIT:-0}" = "1" ] && [ -f /workdir/.host_restore_marker ]; then
-            if find staging_dir/hostpkg build_dir/hostpkg -newer /workdir/.host_restore_marker -print -quit 2>/dev/null | grep -q .; then
+            if find staging_dir/hostpkg build_dir/hostpkg build_dir/host -newer /workdir/.host_restore_marker -print -quit 2>/dev/null | grep -q .; then
               HOST_DIRTY=1
               echo "::notice::hostpkg 较恢复时点发生了变化 (HOST_DIRTY=1)，本轮回写 hostpkg 缓存"
               echo "[cache-hostdirty] HOST_DIRTY=1" >> "$TIMING_FILE"
@@ -551,9 +553,9 @@ jobs:
             echo "rustc before pack:"
             find staging_dir/hostpkg -maxdepth 3 -name 'rustc*' 2>/dev/null | head -5
             echo "rust build dir before pack:"
-            find build_dir/hostpkg -maxdepth 1 -name 'rust*' 2>/dev/null | head -5
-            if [ -d staging_dir/hostpkg ] || [ -d build_dir/hostpkg ]; then
-              ( ls -d staging_dir/hostpkg build_dir/hostpkg 2>/dev/null ) > /tmp/host_list
+            find build_dir/hostpkg build_dir/host -maxdepth 5 -name 'rust*' 2>/dev/null | head -10
+            if [ -d staging_dir/hostpkg ] || [ -d build_dir/hostpkg ] || [ -d build_dir/host ]; then
+              ( ls -d staging_dir/hostpkg build_dir/hostpkg build_dir/host 2>/dev/null ) > /tmp/host_list
               pack_gz /tmp/cacheout/hostpkg.tar.gz -C /workdir/openwrt -T /tmp/host_list
             else
               echo "no hostpkg dir to pack"
@@ -578,7 +580,9 @@ jobs:
           fi
           if [ -f /tmp/cacheout/hostpkg.tar.gz ]; then
             tar -tzf /tmp/cacheout/hostpkg.tar.gz > /tmp/host_content.txt 2>/dev/null || true
-            if grep -qE '/rustc($|-)' /tmp/host_content.txt || grep -qE '^build_dir/hostpkg/rust-' /tmp/host_content.txt; then
+            if grep -qE '/rustc($|-)' /tmp/host_content.txt \\
+               || grep -qE '^build_dir/hostpkg/rust-' /tmp/host_content.txt \\
+               || grep -qE '^build_dir/host/.*rust-' /tmp/host_content.txt; then
               echo "hostpkg archive self-check OK: rustc present"
               echo "[cache-verify] hostpkg.tar.gz: ok" >> "$TIMING_FILE"
             else
