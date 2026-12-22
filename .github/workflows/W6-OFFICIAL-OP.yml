@@ -615,8 +615,8 @@ jobs:
           # 时退出码非 0 导致的误报已消除。
           ls -d build_dir/hostpkg/rust-* 2>/dev/null || true
           ls -d build_dir/hostpkg/go-* 2>/dev/null || true
-          if ! find staging_dir/hostpkg staging_dir/host build_dir/hostpkg \
-                    -maxdepth 3 \( -name 'rustc*' -o -name 'rust-*' \) -print -quit 2>/dev/null | grep -q .; then
+          if ! find staging_dir/hostpkg staging_dir/host build_dir/hostpkg build_dir/host \
+                    -maxdepth 5 \( -name 'rustc*' -o -name 'rust-*' \) -print -quit 2>/dev/null | grep -q .; then
             echo "::notice::恢复的工具链缓存缺少 rust host 产物，本轮将重编 rust，结束后回写缓存"
             echo "HOST_MISSING_RUST=1" >> "$GITHUB_ENV"
           else
@@ -1082,11 +1082,11 @@ jobs:
           # 若不存在（rust host 编译失败被跳过、目录被意外清理），上传只会
           # 用一份没有 rust 的归档覆盖旧缓存，让下一轮继续重编 rust。
           # 所以这里硬性拒绝上传。
-          if ! find staging_dir/hostpkg staging_dir/host build_dir/hostpkg \
-                    -maxdepth 3 \( -name 'rustc*' -o -name 'rust-*' \) -print -quit 2>/dev/null | grep -q .; then
+          if ! find staging_dir/hostpkg staging_dir/host build_dir/hostpkg build_dir/host \
+                    -maxdepth 5 \( -name 'rustc*' -o -name 'rust-*' \) -print -quit 2>/dev/null | grep -q .; then
             echo "::error::host 侧没有 rust 产物（rust host 未成功编出？），不上传以免覆盖缓存，下一轮继续自愈"
             echo "rust 产物搜索结果："
-            find staging_dir/hostpkg staging_dir/host build_dir/hostpkg -maxdepth 3 -name '*rust*' 2>/dev/null | head -10 || true
+            find staging_dir/hostpkg staging_dir/host build_dir/hostpkg build_dir/host -maxdepth 5 -name '*rust*' 2>/dev/null | head -10 || true
             rm -rf /tmp/cacheout
             exit 1
           fi
