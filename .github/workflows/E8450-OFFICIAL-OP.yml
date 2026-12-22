@@ -109,6 +109,7 @@ jobs:
             mv "$FEEDS_CONF" openwrt/feeds.conf.default
             echo "使用仓库自定义 feeds: $FEEDS_CONF"
           else
+            # 这个仓库没有 E8450/feeds.conf.default，按原逻辑直接用上游分支自带的 feeds.conf.default
             echo "::notice::$FEEDS_CONF 不存在，使用上游分支自带的 feeds.conf.default"
           fi
           chmod +x "$DIY_P1_SH"
@@ -568,6 +569,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           COMPILE_OK: ${{ steps.compile.outputs.status == 'success' && 'success' || 'failure' }}
         run: |
+          # GitHub 的 run 块是 `bash -e` 执行的，本节里只要有一条列举类命令返回非 0（例如某个目录
+          # 这轮没生成时 `ls -d` 返回 2、通配没命中），整节就会当场中断：toolchain / ccache /
+          # hostpkg / target 一个都没写，下一轮又从冷编译开始。这里显式关掉 -e，四段各自独立判断成败。
+          set +e
           set -uo pipefail
           CACHE_PREFIX="${CACHE_PREFIX:?CACHE_PREFIX must be set}"
           TIMING_FILE=/workdir/openwrt/build-task-timings.txt
@@ -577,6 +582,10 @@ jobs:
             echo "skip saving cache"
             exit 0
           fi
+
+          SAVED_TOOLCHAIN=0
+          SAVED_HOSTPKG=0
+          SAVED_TARGET=0
 
           FREE_TMP_MB="$(df -Pm /tmp | awk 'NR==2{print $4}')"
           FREE_WD_MB="$(df -Pm /workdir | awk 'NR==2{print $4}')"
@@ -596,6 +605,7 @@ jobs:
             if command -v pigz >/dev/null 2>&1; then pigz -1 -p "$THREADS"; else gzip -1; fi
           }
 
+          # 打包：tar 的退出码是唯一判据（原来包完再做一次 tar -tf 校验，对几 G 的包等于白读一遍）
           pack_gz() {
             out="$1"; shift
             t0=$(date +%s)
@@ -604,19 +614,30 @@ jobs:
             local tar_rc="${ps[0]:-1}"
             local gz_rc="${ps[1]:-1}"
             if [ "$tar_rc" -ne 0 ] || [ "$gz_rc" -ne 0 ]; then
-              rc=$(( tar_rc != 0 ? tar_rc : gz_rc ))
               echo "::error::pack_gz failed for $out (tar_rc=$tar_rc, gz_rc=$gz_rc)"
               rm -f "$out"
-            else
-              rc=0
             fi
             t1=$(date +%s)
             if [ -f "$out" ]; then
-              echo "$out: $(du -h "$out" | cut -f1) (packed in $((t1-t0))s, rc=$rc)"
-              echo "[cache-pack] $(basename "$out"): size=$(du -h "$out" | cut -f1) duration=$((t1-t0))s rc=$rc" >> "$TIMING_FILE"
+              echo "$out: $(du -h "$out" | cut -f1) (packed in $((t1-t0))s)"
+              echo "[cache-pack] $(basename "$out"): size=$(du -h "$out" | cut -f1) duration=$((t1-t0))s" >> "$TIMING_FILE"
             else
               echo "[cache-pack] $(basename "$out"): FAILED (tar_rc=$tar_rc gz_rc=$gz_rc)" >> "$TIMING_FILE"
             fi
+          }
+
+          # 相对路径列表：目录与文件各自判断，任何一项缺失都只跳过这一项，不会让调用方中断
+          list_dirs() {
+            for d in "$@"; do
+              [ -d "$d" ] && echo "$d"
+            done
+            return 0
+          }
+          list_paths() {
+            for p in "$@"; do
+              [ -e "$p" ] && echo "$p"
+            done
+            return 0
           }
 
           push_assets() {
@@ -688,22 +709,32 @@ jobs:
             rm -rf "$d"
             if [ $ok = 1 ]; then
               echo "[cache-upload] ${tag}: ok" >> "$TIMING_FILE"
-            else
-              echo "[cache-upload] ${tag}: FAILED" >> "$TIMING_FILE"
+              return 0
             fi
+            echo "[cache-upload] ${tag}: FAILED" >> "$TIMING_FILE"
+            return 1
           }
 
           rm -rf /tmp/cacheout && mkdir -p /tmp/cacheout
 
-          # 1) 核心工具链 + ccache：工具链 miss 且编译成功时保存
+          # 1) 核心工具链：工具链 miss 且编译成功时保存
           if [ "${TC_HIT:-0}" != "1" ] && [ "$COMPILE_OK" = "success" ]; then
             if compgen -G "staging_dir/tool*" > /dev/null; then
-              ( cd staging_dir && ls -d host tool* 2>/dev/null ) > /tmp/tc_list
-              pack_gz /tmp/cacheout/toolchain.tar.gz -C staging_dir -T /tmp/tc_list
+              ( cd staging_dir && ls -d host tool* 2>/dev/null ) > /tmp/tc_list 2>/dev/null || true
+              if grep -qx 'host' /tmp/tc_list && grep -qE '^toolchain-' /tmp/tc_list; then
+                pack_gz /tmp/cacheout/toolchain.tar.gz -C staging_dir -T /tmp/tc_list
+              else
+                echo "::warning::staging_dir 里缺 host 或 toolchain-*，跳过工具链缓存"
+                echo "[cache-skip] toolchain: staging_dir incomplete" >> "$TIMING_FILE"
+              fi
+            else
+              echo "::warning::没有 staging_dir/tool*，跳过工具链缓存"
+              echo "[cache-skip] toolchain: staging_dir/tool* missing" >> "$TIMING_FILE"
             fi
           fi
 
-          # 2) hostpkg/rust：把 rust 构建树与安装结果一起缓存，和 target 缓存解耦
+          # 2) hostpkg/rust：把 rust 构建树与安装结果一起缓存，和 target 缓存解耦。
+          # 清单用 [ -d ]/[ -e ] 逐个判断生成，目录这轮不存在就只少一项，不会像 `ls -d` 那样整节退出。
           HOST_DIRTY=0
           if [ "${HOST_HIT:-0}" = "1" ] && [ -f /workdir/.host_restore_marker ]; then
             if find staging_dir/hostpkg build_dir/hostpkg build_dir/host \
@@ -721,49 +752,29 @@ jobs:
              && { [ "${HOST_HIT:-0}" != "1" ] || [ "${HOST_CHANGED:-0}" = "1" ] || [ "${TC_HIT:-0}" != "1" ] || [ "$HOST_DIRTY" = "1" ]; }; then
             echo "saving hostpkg cache (HOST_HIT=${HOST_HIT:-0} HOST_CHANGED=${HOST_CHANGED:-0} HOST_DIRTY=${HOST_DIRTY:-0} TC_HIT=${TC_HIT:-0})"
             {
-              ls -d staging_dir/hostpkg build_dir/hostpkg build_dir/host 2>/dev/null
-              ls -d build_dir/target-*/host/rustc-* 2>/dev/null
+              list_dirs staging_dir/hostpkg build_dir/hostpkg build_dir/host
+              list_dirs build_dir/target-*/host/rustc-*
               # 只带 rust 自己的安装产物，避免把 staging_dir/target-*/host 里别的 host 工具用旧副本覆盖
-              for p in staging_dir/target-*/host/bin/rust* staging_dir/target-*/host/bin/cargo* \
-                       staging_dir/target-*/host/lib/rustlib \
-                       staging_dir/target-*/host/lib/librustc* staging_dir/target-*/host/lib/libstd-* \
-                       staging_dir/target-*/host/lib/libtest-* staging_dir/target-*/host/lib/libproc_macro*; do
-                [ -e "$p" ] && echo "$p"
-              done
-            } > /tmp/host_list
-            if [ -s /tmp/host_list ]; then
-              pack_gz /tmp/cacheout/hostpkg.tar.gz -C /workdir/openwrt -T /tmp/host_list
-            else
-              echo "no hostpkg dir to pack"
-            fi
-          fi
-
-          # 打包后自检
-          if [ -f /tmp/cacheout/toolchain.tar.gz ]; then
-            tar -tzf /tmp/cacheout/toolchain.tar.gz > /tmp/tc_content.txt 2>/dev/null || true
-            if grep -qE '^toolchain-[^/]+/' /tmp/tc_content.txt && grep -qE '^host/' /tmp/tc_content.txt; then
-              echo "[cache-verify] toolchain.tar.gz: ok" >> "$TIMING_FILE"
-            else
-              echo "::error::toolchain archive 缺少 toolchain-*/host 条目，放弃上传"
-              rm -f /tmp/cacheout/toolchain.tar.gz
-            fi
-            rm -f /tmp/tc_content.txt
-          fi
-          if [ -f /tmp/cacheout/hostpkg.tar.gz ]; then
-            tar -tzf /tmp/cacheout/hostpkg.tar.gz > /tmp/host_content.txt 2>/dev/null || true
+              list_paths staging_dir/target-*/host/bin/rust* staging_dir/target-*/host/bin/cargo* \
+                         staging_dir/target-*/host/lib/rustlib \
+                         staging_dir/target-*/host/lib/librustc* staging_dir/target-*/host/lib/libstd-* \
+                         staging_dir/target-*/host/lib/libtest-* staging_dir/target-*/host/lib/libproc_macro*
+            } > /tmp/host_list 2>/dev/null || true
             host_ok=1
             if grep -qE '^CONFIG_PACKAGE_rust=[ym]' .config 2>/dev/null; then
-              grep -qE '^staging_dir/hostpkg/stamp/\.rust_installed$' /tmp/host_content.txt || host_ok=0
-              grep -qE '^staging_dir/target-[^/]+/host/bin/rustc$' /tmp/host_content.txt || host_ok=0
-              grep -qE '^build_dir/target-[^/]+/host/rustc-' /tmp/host_content.txt || host_ok=0
+              grep -qE '^staging_dir/hostpkg/stamp/\.rust_installed$' /tmp/host_list || host_ok=0
+              grep -qE '^staging_dir/target-[^/]+/host/bin/rustc$' /tmp/host_list || host_ok=0
+              grep -qE '^build_dir/target-[^/]+/host/rustc-' /tmp/host_list || host_ok=0
             fi
-            if [ "$host_ok" = "1" ]; then
-              echo "[cache-verify] hostpkg.tar.gz: ok" >> "$TIMING_FILE"
+            if [ "$host_ok" != "1" ]; then
+              echo "::error::hostpkg 清单缺少 rust 产物（stamp / rustc / rustc 构建目录），放弃上传，避免下轮 rust 全量重编"
+              echo "[cache-skip] hostpkg: rust artifacts missing" >> "$TIMING_FILE"
+            elif [ -s /tmp/host_list ]; then
+              pack_gz /tmp/cacheout/hostpkg.tar.gz -C /workdir/openwrt -T /tmp/host_list
             else
-              echo "::error::hostpkg archive 缺少 rust 产物，放弃上传（否则下轮 rust host 必全量重编）"
-              rm -f /tmp/cacheout/hostpkg.tar.gz
+              echo "::warning::没有 hostpkg 目录可打包"
+              echo "[cache-skip] hostpkg: nothing to pack" >> "$TIMING_FILE"
             fi
-            rm -f /tmp/host_content.txt
           fi
 
           # 3) ccache 每轮保存
@@ -771,15 +782,19 @@ jobs:
             pack_gz /tmp/cacheout/ccache_topdir.tar.gz -C . .ccache
           fi
 
-          if ls /tmp/cacheout/* >/dev/null 2>&1; then
+          if [ -f /tmp/cacheout/toolchain.tar.gz ] || [ -f /tmp/cacheout/ccache_topdir.tar.gz ] || [ -f /tmp/cacheout/hostpkg.tar.gz ]; then
             files=()
             [ -f /tmp/cacheout/toolchain.tar.gz ] && files+=(/tmp/cacheout/toolchain.tar.gz)
             [ -f /tmp/cacheout/ccache_topdir.tar.gz ] && files+=(/tmp/cacheout/ccache_topdir.tar.gz)
+            had_tc=0
+            case " ${files[*]} " in *toolchain.tar.gz*) had_tc=1 ;; esac
             if [ ${#files[@]} -gt 0 ]; then
-              push_assets "$CACHE_TAG" "OpenWrt core toolchain + ccache (E8450)" "${files[@]}"
+              if push_assets "$CACHE_TAG" "OpenWrt core toolchain + ccache (E8450)" "${files[@]}"; then
+                [ "$had_tc" = 1 ] && SAVED_TOOLCHAIN=1
+              fi
             fi
             if [ -f /tmp/cacheout/hostpkg.tar.gz ] && [ -n "${HOST_TAG:-}" ]; then
-              push_assets "$HOST_TAG" "OpenWrt rust hostpkg cache (E8450)" /tmp/cacheout/hostpkg.tar.gz
+              push_assets "$HOST_TAG" "OpenWrt rust hostpkg cache (E8450)" /tmp/cacheout/hostpkg.tar.gz && SAVED_HOSTPKG=1
             fi
           fi
 
@@ -791,17 +806,28 @@ jobs:
             fi
             if [ "${TARGET_HIT:-0}" = "1" ] && [ "$CUR_FP" = "${TARGET_TREE_FP:-}" ]; then
               echo "target build tree unchanged, skip upload"
+              echo "[cache-skip] target: tree unchanged" >> "$TIMING_FILE"
             else
-              { ls -d build_dir/target-* staging_dir/target-* 2>/dev/null; } > /tmp/target_list
-              if [ -s /tmp/target_list ]; then
+              list_dirs build_dir/target-* staging_dir/target-* > /tmp/target_list 2>/dev/null || true
+              if [ -s /tmp/target_list ] && grep -qE '^build_dir/target-' /tmp/target_list; then
                 pack_gz /tmp/cacheout/target.tar.gz -C /workdir/openwrt -T /tmp/target_list
-                [ -f /tmp/cacheout/target.tar.gz ] && \
-                  push_assets "$TARGET_TAG" "OpenWrt target tree cache (E8450)" /tmp/cacheout/target.tar.gz
+                if [ -f /tmp/cacheout/target.tar.gz ]; then
+                  push_assets "$TARGET_TAG" "OpenWrt target tree cache (E8450)" /tmp/cacheout/target.tar.gz && SAVED_TARGET=1
+                fi
+              else
+                echo "::warning::没有 target 构建树可打包，本轮不写 target 缓存"
+                echo "[cache-skip] target: build_dir/target-* missing" >> "$TIMING_FILE"
               fi
             fi
           fi
 
           rm -rf /tmp/cacheout
+
+          echo "[cache-save-summary] toolchain=${SAVED_TOOLCHAIN} hostpkg=${SAVED_HOSTPKG} target=${SAVED_TARGET}" >> "$TIMING_FILE"
+          echo "cache save summary: toolchain=${SAVED_TOOLCHAIN} hostpkg=${SAVED_HOSTPKG} target=${SAVED_TARGET}"
+          if [ "${TARGET_HIT:-0}" != "1" ] && [ "$COMPILE_OK" = "success" ] && [ "$SAVED_TARGET" != "1" ]; then
+            echo "::warning::本轮没有写入 target 缓存，下一轮仍会全量重编"
+          fi
 
           # 清理 7 天未使用的旧缓存（按 updated_at；命中的缓存会被 touch_release 刷新）
           if command -v jq >/dev/null 2>&1; then
@@ -823,6 +849,7 @@ jobs:
                 done
           fi
           echo "Cache save end UTC: $(date -u +%FT%TZ)" >> "$TIMING_FILE"
+          exit 0
 
       - name: Organize files
         id: organize
