@@ -47,7 +47,8 @@ env:
   SELECTED_PACKAGE_NAMES: "golang glib2 curl bind"
   CCACHE_DIR: /workdir/.ccache
   CCACHE_MAXSIZE: 5G
-  # 需在仓库 Settings -> Secrets and variables -> Actions -> Variables 中设置 GOLANG_FEED_COMMIT（完整 40 位 SHA）。
+  # Golang feed 固定到经确认的 27.x commit，避免上游分支前进导致构建漂移。
+  GOLANG_FEED_COMMIT: f6dc3b9748b0ed1ed38933f913e1516e187868d2
 
 jobs:
   build:
@@ -60,24 +61,59 @@ jobs:
       - name: Optimize environment and clear disk space
         env:
           DEBIAN_FRONTEND: noninteractive
+          TZ: Asia/Shanghai
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
 
           echo "Removing unused SDKs and updating apt index in parallel..."
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /usr/share/swift \
-            /opt/ghc /opt/hostedtoolcache/CodeQL /opt/az /usr/local/share/boost \
-            /usr/share/gradle /opt/microsoft &
+
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /usr/share/swift \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /opt/az \
+            /usr/local/share/boost \
+            /usr/share/gradle \
+            /opt/microsoft &
           RM_PID=$!
-          sudo -E apt-get -qq update &
+
+          sudo -E apt-get -qq -o Acquire::Retries=3 update &
           APT_PID=$!
-          wait "$RM_PID" "$APT_PID"
+
+          # 等待两个任务完成，并分别检查退出状态
+          set +e
+          wait "$RM_PID"
+          RM_STATUS=$?
+          wait "$APT_PID"
+          APT_STATUS=$?
+          set -e
+
+          if [ "$RM_STATUS" -ne 0 ]; then
+            echo "::error::Unused SDK cleanup failed"
+            exit 1
+          fi
+
+          if [ "$APT_STATUS" -ne 0 ]; then
+            echo "::error::apt-get update failed"
+            exit 1
+          fi
 
           echo "Installing dependencies..."
-          sudo -E apt-get -qq install -y --no-install-recommends \
-            -o Acquire::Retries=3 \
-            build-essential clang llvm flex bison g++ gawk gcc-multilib g++-multilib \
-            gettext git libncurses-dev libssl-dev dos2unix dwarves quilt jq ninja-build ccache \
-            python3-setuptools rsync swig unzip zlib1g-dev file wget xsltproc zip zstd
+
+          sudo -E apt-get -qq -o Acquire::Retries=3 install -y \
+            --no-install-recommends \
+            build-essential clang llvm flex bison g++ gawk \
+            gcc-multilib g++-multilib gettext git \
+            libncurses-dev libssl-dev dos2unix dwarves \
+            quilt jq ninja-build python3-setuptools \
+            rsync swig unzip zlib1g-dev file wget \
+            xsltproc zip zstd
+
+          echo "Cleaning apt cache..."
+          sudo apt-get -qq clean
+          sudo rm -rf /var/lib/apt/lists/*
 
           echo "Setting timezone..."
           sudo ln -sf "/usr/share/zoneinfo/${TZ}" /etc/localtime
@@ -85,8 +121,9 @@ jobs:
 
           echo "Creating workdir..."
           sudo mkdir -p /workdir
-          sudo chown "$USER":"$(id -gn)" /workdir
+          sudo chown "$(id -un):$(id -gn)" /workdir
 
+          echo "Environment preparation completed."
 
       # 保留完整提交历史以支持路径过滤；blob:none 按需取文件内容，降低克隆耗时。
       - name: Clone source code
@@ -213,7 +250,6 @@ jobs:
         id: restore
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GOLANG_FEED_COMMIT: ${{ vars.GOLANG_FEED_COMMIT }}
           CLEAN_CACHE: ${{ github.event.inputs.clean_cache || github.event.client_payload.clean_cache || 'false' }}
         run: |
           set -Eeuo pipefail
@@ -237,24 +273,27 @@ jobs:
           # 完整 .config 哈希仅用于日志排查，不参与 Key
           CONFIG_HASH="$(sha256sum .config | awk '{print $1}')"
 
-          # Golang feed 固定到仓库变量 GOLANG_FEED_COMMIT（完整 40 位 SHA）。
-          if [ ! -d feeds/packages/lang/golang ]; then
-            echo "::error::feeds/packages/lang/golang not found"
+          # 固定 Golang feed 到已确认的 40 位 commit；不依赖 GitHub Repository Variable。
+          # DIY part-1 仍需先将 sbwml/packages_lang_golang 克隆到该目录。
+          GOLANG_FEED_DIR=feeds/packages/lang/golang
+          GOLANG_FEED_COMMIT="${GOLANG_FEED_COMMIT:?GOLANG_FEED_COMMIT is not set}"
+          if ! [[ "$GOLANG_FEED_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::GOLANG_FEED_COMMIT must be a full 40-character lowercase SHA"
             exit 1
           fi
-          GOLANG_FEED_COMMIT="${GOLANG_FEED_COMMIT:-}"
-          if ! [[ "$GOLANG_FEED_COMMIT" =~ ^[0-9a-fA-F]{40}$ ]]; then
-            echo "::error::Set repository variable GOLANG_FEED_COMMIT to the approved 40-character SHA for sbwml/packages_lang_golang 27.x"
+          if [ ! -d "$GOLANG_FEED_DIR/.git" ]; then
+            echo "::error::${GOLANG_FEED_DIR}/.git missing; ensure DIY part-1 clones sbwml/packages_lang_golang"
             exit 1
           fi
-          git -C feeds/packages/lang/golang fetch -q --depth=1 origin "$GOLANG_FEED_COMMIT"
-          git -C feeds/packages/lang/golang checkout -q --detach "$GOLANG_FEED_COMMIT"
-          ACTUAL_GOLANG_COMMIT="$(git -C feeds/packages/lang/golang rev-parse HEAD)"
+          git -C "$GOLANG_FEED_DIR" fetch -q origin "$GOLANG_FEED_COMMIT"
+          git -C "$GOLANG_FEED_DIR" checkout -q --detach "$GOLANG_FEED_COMMIT"
+          ACTUAL_GOLANG_COMMIT="$(git -C "$GOLANG_FEED_DIR" rev-parse HEAD)"
           if [ "$ACTUAL_GOLANG_COMMIT" != "$GOLANG_FEED_COMMIT" ]; then
-            echo "::error::Golang feed commit mismatch"
+            echo "::error::Golang commit mismatch: expected $GOLANG_FEED_COMMIT, got $ACTUAL_GOLANG_COMMIT"
             exit 1
           fi
-          rm -rf feeds/packages/lang/golang/.git
+          echo "Golang feed pinned commit: ${ACTUAL_GOLANG_COMMIT}"
+          rm -rf "$GOLANG_FEED_DIR/.git"
           ./scripts/feeds update -i packages
           ./scripts/feeds install -f golang
 
