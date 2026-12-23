@@ -278,7 +278,7 @@ jobs:
           echo "Rust feed commit: $RUST_FEED_COMMIT"
           echo "Selected package source hash: $PACKAGE_SOURCE_HASH"
           echo "CACHE_TAG=${CACHE_TAG}" >> "$GITHUB_ENV"
-          # [修复] 导出给 Save 步骤使用 (Release notes 中的 toolchain= 字段)
+          # 导出给 Save 步骤使用 (Release notes 中的 toolchain= 字段)
           echo "TOOLCHAIN_HASH=${TOOLCHAIN_HASH}" >> "$GITHUB_ENV"
           echo "Cache key (release tag): ${CACHE_TAG}"
 
@@ -375,49 +375,51 @@ jobs:
           # 意图不符, 剥离不完整, 复核降级导致工具链被重编。
           # v2 改用 python 按 token 精确删除, 删除前后打印行内容,
           # 复核不过直接硬失败, 不带不一致的 Makefile 进入编译。
+          # 注意: heredoc 内容与 PYEOF 终止符必须与 run 脚本基准缩进对齐,
+          # YAML 剥离该缩进后 python 恰好顶格执行。
           set +e
           python3 <<'PYEOF'
-import re
+          import re
 
-PATH = "Makefile"
-TOKEN = re.compile(r'\s*\$\((?:tools|toolchain)/stamp-(?:compile|install)\)')
-LEFTOVER = re.compile(r'\$\((?:tools|toolchain)/stamp-')
-PREFIXES = ("prepare:", "$(target/stamp-compile):")
+          PATH = "Makefile"
+          TOKEN = re.compile(r'\s*\$\((?:tools|toolchain)/stamp-(?:compile|install)\)')
+          LEFTOVER = re.compile(r'\$\((?:tools|toolchain)/stamp-')
+          PREFIXES = ("prepare:", "$(target/stamp-compile):")
 
-with open(PATH, encoding="utf-8") as f:
-    lines = f.readlines()
+          with open(PATH, encoding="utf-8") as f:
+              lines = f.readlines()
 
-removed = 0
-for i, line in enumerate(lines):
-    if line.startswith(PREFIXES):
-        new_line, n = TOKEN.subn("", line)
-        if n:
-            print(f"strip[{i+1}]: {line.rstrip()}  ->  {new_line.rstrip()}")
-            lines[i] = new_line
-            removed += n
+          removed = 0
+          for i, line in enumerate(lines):
+              if line.startswith(PREFIXES):
+                  new_line, n = TOKEN.subn("", line)
+                  if n:
+                      print(f"strip[{i+1}]: {line.rstrip()}  ->  {new_line.rstrip()}")
+                      lines[i] = new_line
+                      removed += n
 
-if removed == 0:
-    print("NOTICE: no toolchain stamp deps on prepare/target lines (layout changed?)")
-    raise SystemExit(3)
+          if removed == 0:
+              print("NOTICE: no toolchain stamp deps on prepare/target lines (layout changed?)")
+              raise SystemExit(3)
 
-leftover = [l.rstrip() for l in lines
-            if l.startswith(PREFIXES) and LEFTOVER.search(l)]
-if leftover:
-    for l in leftover:
-        print("LEFTOVER: " + l)
-    raise SystemExit(1)
+          leftover = [l.rstrip() for l in lines
+                      if l.startswith(PREFIXES) and LEFTOVER.search(l)]
+          if leftover:
+              for l in leftover:
+                  print("LEFTOVER: " + l)
+              raise SystemExit(1)
 
-with open(PATH, "w", encoding="utf-8") as f:
-    f.writelines(lines)
-print(f"removed {removed} toolchain stamp deps (verified)")
-PYEOF
-rc=$?
-set -e
-case "$rc" in
-  0) echo "Toolchain stamp dependencies stripped (verified: token-level + post-check)" ;;
-  3) echo "::warning::Upstream Makefile layout changed; nothing to strip. Falling back to normal build (toolchain rebuild; cache partially wasted)." ;;
-  *) echo "::error::toolchain dep strip failed post-check (rc=$rc); refusing to continue with an inconsistent Makefile"; exit 1 ;;
-esac
+          with open(PATH, "w", encoding="utf-8") as f:
+              f.writelines(lines)
+          print(f"removed {removed} toolchain stamp deps (verified)")
+          PYEOF
+          rc=$?
+          set -e
+          case "$rc" in
+            0) echo "Toolchain stamp dependencies stripped (verified: token-level + post-check)" ;;
+            3) echo "::warning::Upstream Makefile layout changed; nothing to strip. Falling back to normal build (toolchain rebuild; cache partially wasted)." ;;
+            *) echo "::error::toolchain dep strip failed post-check (rc=$rc); refusing to continue with an inconsistent Makefile"; exit 1 ;;
+          esac
 
           rm -rf /tmp/cache
           echo "hit=1" >> "$GITHUB_OUTPUT"
