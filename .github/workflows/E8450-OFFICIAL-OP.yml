@@ -344,7 +344,10 @@ jobs:
           du -sh build_dir/target-* staging_dir/target-* 2>/dev/null
           echo "TARGET_HIT=1" >> "$GITHUB_ENV"
           if compgen -G 'build_dir/target-*/host' >/dev/null || compgen -G 'staging_dir/target-*/host' >/dev/null; then
-            echo "::notice::target 缓存是旧布局（仍含 host/ 子目录），本轮会按新布局重写该缓存"
+            echo "::warning::检测到旧 Target 缓存仍包含 host/ 子目录；这些目录由 Hostpkg 缓存独立管理"
+            echo "::notice::删除旧 Target 中重复的 host/ 子目录，避免随后 Hostpkg 再次恢复同一批文件"
+            du -sh build_dir/target-*/host staging_dir/target-*/host 2>/dev/null || true
+            rm -rf build_dir/target-*/host staging_dir/target-*/host
             echo "TARGET_LEGACY=1" >> "$GITHUB_ENV"
           fi
           touch_release "$TARGET_TAG"
@@ -456,7 +459,7 @@ jobs:
             TARGET_TREE_FP=$(find build_dir/target-* staging_dir/target-* \
               -path 'build_dir/target-*/host' -prune -o \
               -path 'staging_dir/target-*/host' -prune -o \
-              -printf '%p\t%s\n' 2>/dev/null | sort | sha256sum | cut -c1-32)
+              -type f -printf '%p\t%s\t%T@\n' 2>/dev/null | sort | sha256sum | cut -c1-32)
             echo "TARGET_TREE_FP=${TARGET_TREE_FP}" >> "$GITHUB_ENV"
           fi
 
@@ -616,11 +619,14 @@ jobs:
             out="$1"; shift
             t0=$(date +%s)
             tar -cf - "$@" | fast_gzip > "$out"
-            local ps=("${PIPESTATUS[@]}")
+            local -a ps=("${PIPESTATUS[@]}")
             local tar_rc="${ps[0]:-1}"
             local gz_rc="${ps[1]:-1}"
-            if [ "$tar_rc" -ne 0 ] || [ "$gz_rc" -ne 0 ]; then
-              echo "::error::pack_gz failed for $out (tar_rc=$tar_rc, gz_rc=$gz_rc)"
+            if [ "$tar_rc" -ne 0 ] || [ "$gz_rc" -ne 0 ] || [ ! -s "$out" ]; then
+              echo "::error::pack_gz failed for $out (tar_rc=$tar_rc, gzip_rc=$gz_rc)"
+              rm -f "$out"
+            elif ! gzip -t "$out"; then
+              echo "::error::gzip integrity check failed for $out"
               rm -f "$out"
             fi
             t1=$(date +%s)
@@ -660,10 +666,28 @@ jobs:
                 rm -f "$f" "${d}/${b}.sha256"
                 continue
               fi
-              split -b 1900M -d -a 3 "$f" "${d}/${b}-"
+              if ! split -b 1900M -d -a 3 "$f" "${d}/${b}-"; then
+                echo "::error::split failed for ${b}; do not upload an incomplete archive"
+                rm -f "$f" "${d}/${b}.sha256" "${d}/${b}-"*
+                continue
+              fi
+              if ! compgen -G "${d}/${b}-[0-9][0-9][0-9]" >/dev/null; then
+                echo "::error::split produced no archive parts for ${b}"
+                rm -f "$f" "${d}/${b}.sha256" "${d}/${b}-"*
+                continue
+              fi
               rm -f "$f"
             done
-            [ -z "$(ls -A "$d")" ] && { rm -rf "$d"; return 0; }
+            # A checksum without its corresponding data parts is never a valid upload set.
+            for sum in "$d"/*.sha256; do
+              [ -f "$sum" ] || continue
+              base="${sum%.sha256}"
+              if ! compgen -G "${base}-[0-9][0-9][0-9]" >/dev/null; then
+                echo "::warning::缺少归档分片，丢弃孤立校验文件 $(basename "$sum")"
+                rm -f "$sum"
+              fi
+            done
+            [ -z "$(ls -A "$d")" ] && { rm -rf "$d"; return 1; }
 
             echo "uploading $(ls "$d" | wc -l) asset(s) -> ${tag}"
             ok=0
@@ -704,12 +728,10 @@ jobs:
             fi
 
             if [ $ok = 0 ]; then
-              echo "::warning::上传 ${tag} 失败，删除该 tag 下所有分片以避免混合状态"
-              gh release view "$tag" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' 2>/dev/null \
-                | grep -E -- '-[0-9]{3}$|\.sha256$' \
-                | while read -r a; do
-                    [ -n "$a" ] && gh release delete-asset "$tag" "$a" -R "$GITHUB_REPOSITORY" -y || true
-                  done
+              # Never bulk-delete release assets after an upload failure.
+              # Note: --clobber can still have replaced some same-name parts before failing;
+              # restore-side SHA256 detects such a mixed generation and treats it as a cache miss.
+              echo "::warning::上传 ${tag} 失败；保留 Release 中已有资产，避免主动销毁可恢复缓存"
             fi
 
             rm -rf "$d"
@@ -739,7 +761,8 @@ jobs:
             fi
           fi
 
-          # 2) hostpkg/rust：整目录拿走 staging_dir/hostpkg + build_dir/hostpkg + 两级 host/，和 target 缓存完全不重叠。
+          # 2) hostpkg/rust：整目录拿走 staging_dir/hostpkg + build_dir/hostpkg + 两级 host/。
+          # 旧 Target 缓存的 host/ 已在 restore_target 阶段删除；新 Target 打包也会排除这些路径。
           # 清单用 [ -d ] 逐个判断生成，目录这轮不存在就只少一项，不会像 `ls -d` 那样整节退出。
           HOST_DIRTY=0
           if [ "${HOST_HIT:-0}" = "1" ] && [ -f /workdir/.host_restore_marker ]; then
@@ -754,7 +777,7 @@ jobs:
           fi
 
           if [ "$COMPILE_OK" = "success" ] \
-             && { [ "${HOST_HIT:-0}" != "1" ] || [ "${HOST_CHANGED:-0}" = "1" ] || [ "${TC_HIT:-0}" != "1" ] || [ "$HOST_DIRTY" = "1" ]; }; then
+             && { [ "${HOST_HIT:-0}" != "1" ] || [ "${HOST_CHANGED:-0}" = "1" ] || [ "$HOST_DIRTY" = "1" ]; }; then
             echo "saving hostpkg cache (HOST_HIT=${HOST_HIT:-0} HOST_CHANGED=${HOST_CHANGED:-0} HOST_DIRTY=${HOST_DIRTY:-0} TC_HIT=${TC_HIT:-0})"
             {
               list_dirs staging_dir/hostpkg build_dir/hostpkg
@@ -806,7 +829,7 @@ jobs:
               CUR_FP=$(find build_dir/target-* staging_dir/target-* \
                 -path 'build_dir/target-*/host' -prune -o \
                 -path 'staging_dir/target-*/host' -prune -o \
-                -printf '%p\t%s\n' 2>/dev/null | sort | sha256sum | cut -c1-32)
+                -type f -printf '%p\t%s\t%T@\n' 2>/dev/null | sort | sha256sum | cut -c1-32)
             fi
             if [ "${TARGET_HIT:-0}" = "1" ] && [ "$CUR_FP" = "${TARGET_TREE_FP:-}" ]; then
               echo "target build tree unchanged, skip upload"
