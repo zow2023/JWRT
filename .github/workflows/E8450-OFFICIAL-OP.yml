@@ -1,4 +1,4 @@
-name: E8450-OFFICIAL-OP
+name: E8450-OpenWrt-v25.12.7
 
 on:
   repository_dispatch:
@@ -24,8 +24,10 @@ on:
         default: 'false'
 
 # 避免相同分支同时运行时互相覆盖缓存 Release。
+# [优化#3] repository_dispatch 触发时 github.event.inputs 为空，
+#          必须回退到 client_payload，否则串行分组与缓存前缀会错绑到默认分支。
 concurrency:
-  group: e8450-${{ github.event.inputs.branch || 'v25.12.7' }}
+  group: e8450-${{ github.event.inputs.branch || github.event.client_payload.branch || 'v25.12.7' }}
   cancel-in-progress: false
 
 permissions:
@@ -34,28 +36,21 @@ permissions:
 
 env:
   REPO_URL: https://github.com/openwrt/openwrt
-  REPO_BRANCH: ${{ github.event.inputs.branch || 'v25.12.7' }}
-
-  CONFIG_FILE: E8450/25126official.config
+  # [优化#3] 三级回退: workflow_dispatch inputs -> repository_dispatch payload -> 默认
+  REPO_BRANCH: ${{ github.event.inputs.branch || github.event.client_payload.branch || 'v25.12.7' }}
+  CONFIG_FILE: E8450/im2512.config
   DIY_P1_SH: E8450/diy-part-1.sh
-  DIY_P2_SH: E8450/diy-part-2.sh
-
+  DIY_P2_SH: E8450/diy-part-4.sh
   UPLOAD_BIN_DIR: "false"
   UPLOAD_FIRMWARE: "true"
   UPLOAD_RELEASE: "false"
-
   TZ: Asia/Shanghai
-
-  # ===== OpenWrt 独立缓存命名空间；不与 ImmortalWrt 缓存混用 =====
-  # 按分支隔离缓存，切换分支时新旧缓存可共存 7 天后自动清理。
-  CACHE_PREFIX: e8450-openwrt-${{ github.event.inputs.branch || 'v25.12.7' }}-cache
-
+  CACHE_PREFIX: e8450-openwrt-${{ github.event.inputs.branch || github.event.client_payload.branch || 'v25.12.7' }}-cache
 
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
-
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -65,10 +60,8 @@ jobs:
           DEBIAN_FRONTEND: noninteractive
         run: |
           set -e
-
           echo "Cleaning Docker..."
           docker system prune -a -f --volumes || true
-
           echo "Removing unused SDKs..."
           sudo rm -rf \
             /usr/share/dotnet \
@@ -80,23 +73,19 @@ jobs:
             /usr/local/share/boost \
             /usr/share/gradle \
             /opt/microsoft
-
           echo "Installing dependencies..."
           sudo -E apt-get -qq update
           sudo -E apt-get -qq install -y --no-install-recommends \
             build-essential clang llvm flex bison g++ gawk gcc-multilib g++-multilib \
             gettext git libncurses-dev libssl-dev dos2unix dwarves quilt npm jq ninja-build \
             python3-setuptools rsync swig unzip zlib1g-dev file wget xsltproc zip zstd
-
           echo "Cleaning apt..."
           sudo -E apt-get -qq autoremove --purge
           sudo -E apt-get -qq clean
           sudo rm -rf /var/lib/apt/lists/*
-
           echo "Setting timezone..."
           sudo ln -sf "/usr/share/zoneinfo/${TZ}" /etc/localtime
           echo "${TZ}" | sudo tee /etc/timezone >/dev/null
-
           echo "Creating workdir..."
           sudo mkdir -p /workdir
           sudo chown "$USER":"$(id -gn)" /workdir
@@ -127,7 +116,6 @@ jobs:
       - name: Load custom feeds
         run: |
           set -e
-
           chmod +x "$DIY_P1_SH"
           cd openwrt
           "$GITHUB_WORKSPACE/$DIY_P1_SH"
@@ -159,19 +147,27 @@ jobs:
           echo "RUST_FEED_COMMIT=${RUST_FEED_COMMIT}" >> "$GITHUB_ENV"
           ./scripts/feeds install -f rust
 
+      - name: Fix Rust build
+        run: |
+          set -e
+          cd openwrt
+          RUST_MAKEFILE="feeds/packages/lang/rust/Makefile"
+          if [[ -f "$RUST_MAKEFILE" ]]; then
+            echo "Disabling Rust remote CI LLVM download."
+            sed -i \
+              's/--set=llvm.download-ci-llvm=true/--set=llvm.download-ci-llvm=false/' \
+              "$RUST_MAKEFILE" || true
+          fi
 
       - name: Load custom configuration
         run: |
           set -e
-
           if [[ -e files ]]; then
             mv files openwrt/files
           fi
-
           if [[ -e "$CONFIG_FILE" ]]; then
             mv "$CONFIG_FILE" openwrt/.config
           fi
-
           chmod +x "$DIY_P2_SH"
           cd openwrt
           "$GITHUB_WORKSPACE/$DIY_P2_SH"
@@ -183,14 +179,12 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
 
- 
       # 先生成最终 .config；缓存 Key 使用 defconfig 后的真实配置。
       - name: Prepare build configuration
         run: |
           set -Eeuo pipefail
           cd openwrt
           make defconfig
-
           # 不使用全局 ccache：避免未指定的第三方插件复用旧编译对象。
           sed -i '/^CONFIG_CCACHE=/d;/^# CONFIG_CCACHE is not set/d' .config
           printf '# CONFIG_CCACHE is not set\n' >> .config
@@ -199,7 +193,6 @@ jobs:
             echo "::error::CONFIG_CCACHE remained enabled; refusing to reuse global compiler cache"
             exit 1
           fi
-
           echo "===== OpenWrt target preflight ====="
           grep -E '^CONFIG_TARGET_(mediatek|mediatek_mt7622)=y' .config || true
           grep -iE '^CONFIG_TARGET_.*DEVICE_.*e8450.*=y$' .config || true
@@ -213,23 +206,27 @@ jobs:
 
       # 缓存 Key 在 feeds、Rust/Golang feed 和最终 .config 均就绪后计算。
       # 只缓存指定的四个耗时任务：golang host-compile、glib2/curl/bind compile。
+      #
+      # [设计说明] DIY 脚本内容不纳入 Key 是有意为之：
+      #   - diy-part-1.sh 只改 feeds 列表/源，影响面已由 feeds.conf.default 指纹覆盖；
+      #   - diy-part-4.sh 的影响面已被 Golang feed commit、Rust feed commit 与
+      #     .config 整体指纹覆盖；
+      #   - 若 DIY 脚本做出上述范围之外的改动，请用 clean_cache=true 重建缓存。
       - name: Restore build cache (release)
         id: restore
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CLEAN_CACHE: ${{ github.event.inputs.clean_cache }}
+          CLEAN_CACHE: ${{ github.event.inputs.clean_cache || github.event.client_payload.clean_cache || 'false' }}
         run: |
           set -Eeuo pipefail
           cd /workdir/openwrt
-          RUST_FEED_COMMIT="${RUST_FEED_COMMIT:-ecc87835376d16ffdee37d1fc674189667f04c56}"
 
+          RUST_FEED_COMMIT="${RUST_FEED_COMMIT:-ecc87835376d16ffdee37d1fc674189667f04c56}"
           SOURCE_COMMIT="$(git rev-parse HEAD)"
           TOOLCHAIN_HASH="$(git log --pretty=tformat:"%h" -n1 tools toolchain)"
           [ -n "$TOOLCHAIN_HASH" ] || TOOLCHAIN_HASH="$(git rev-parse --short HEAD)"
-
           # 使用上游分支自带的 feeds.conf.default，不读取任何 E8450 本地覆盖文件。
           UPSTREAM_FEEDS_HASH="$(sha256sum feeds.conf.default | awk '{print $1}')"
-
           # 配置整体纳入 Key，避免目标架构、ABI、编译选项变化时误恢复旧构建目录。
           CONFIG_HASH="$(sha256sum .config | awk '{print $1}')"
 
@@ -274,7 +271,7 @@ jobs:
 
           if [ "$CLEAN_CACHE" = "true" ]; then
             echo "clean_cache=true: delete all ${CACHE_PREFIX}-* releases, skip restore/save"
-            gh release list -R "$GITHUB_REPOSITORY" --json tagName --jq '.[].tagName' 2>/dev/null \
+            gh release list -R "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName' 2>/dev/null \
               | grep "^${CACHE_PREFIX}-" \
               | while IFS= read -r tag; do
                   echo "deleting cache release: $tag"
@@ -288,10 +285,9 @@ jobs:
             echo "Cache miss: release ${CACHE_TAG} not found"
             exit 0
           fi
-
           if ! gh release download "$CACHE_TAG" -R "$GITHUB_REPOSITORY" -D /tmp/cache \
-               -p 'toolchain.tar.zst-*' -p 'selected-builds.tar.zst-*' \
-               -p 'dl.tar.zst-*'; then
+                -p 'toolchain.tar.zst-*' -p 'selected-builds.tar.zst-*' \
+                -p 'dl.tar.zst-*'; then
             echo "Cache download failed; build without restored cache"
             rm -rf /tmp/cache
             exit 0
@@ -309,16 +305,46 @@ jobs:
             rm -rf staging_dir /tmp/cache
             exit 0
           fi
-          echo "Toolchain cache restored"
 
-          # 仅恢复四个明确指定任务的 build_dir，不恢复 build_dir/host 全目录。
+          # [优化#1] target staging（staging_dir/target-*）必须随缓存恢复：
+          # 它包含 libc/kernel 头文件、所有依赖包 stage 进去的 usr/{include,lib}、
+          # pkginfo 与 root staging，缺失会导致命中后在深处报编译错误。
+          if ! compgen -G 'staging_dir/target-*' >/dev/null; then
+            echo "::warning::staging_dir/target-* missing in cache (stale archive); discard and build cleanly"
+            rm -rf staging_dir /tmp/cache
+            exit 0
+          fi
+          echo "Toolchain + host tools + target staging cache restored"
+
+          # 仅恢复四个明确指定任务的 build_dir 与对应 ipk 产物。
           if compgen -G '/tmp/cache/selected-builds.tar.zst-*' >/dev/null; then
             if cat /tmp/cache/selected-builds.tar.zst-* | tar -I zstd -xf - -C .; then
-              echo "Selected package build directories restored"
+              echo "Selected package build directories + ipk outputs restored"
+              # [优化#4] 新 clone/feeds 检出的源文件 mtime 晚于恢复的 stamp，
+              # 不统一 touch 的话 make 会认为全部过期，把恢复的构建目录重编一遍。
+              # stamp 文件名内含构建变量 hash：config/版本不匹配时自动走全量重建，安全。
+              shopt -s nullglob
+              restored_dirs=()
+              for pattern in \
+                'build_dir/host*/golang-*' \
+                'build_dir/hostpkg/golang-*' \
+                'build_dir/target-*/glib2-*' \
+                'build_dir/target-*/curl-*' \
+                'build_dir/target-*/bind-*'; do
+                for d in $pattern; do restored_dirs+=("$d"); done
+              done
+              shopt -u nullglob
+              if [ ${#restored_dirs[@]} -gt 0 ]; then
+                find "${restored_dirs[@]}" -exec touch {} + 2>/dev/null || true
+                echo "Timestamps refreshed on: ${restored_dirs[*]}"
+              fi
             else
               echo "::warning::Selected package cache archive is corrupt; discard only the four selected build trees"
               rm -rf build_dir/host*/golang-* build_dir/hostpkg/golang-* \
-                build_dir/target-*/glib2-* build_dir/target-*/curl-* build_dir/target-*/bind-*
+                     build_dir/target-*/glib2-* build_dir/target-*/curl-* build_dir/target-*/bind-* || true
+              find bin/targets -path '*/packages/*' -type f \
+                \( -name 'glib2-*' -o -name 'golang-*' -o -name 'curl-*' -o -name 'libcurl-*' -o -name 'bind-*' \) \
+                -delete 2>/dev/null || true
             fi
           fi
 
@@ -331,19 +357,33 @@ jobs:
             fi
           fi
 
-          if ! compgen -G 'staging_dir/tool*' >/dev/null; then
-            echo "Toolchain directory missing after extraction; discard restored build cache"
-            rm -rf staging_dir /tmp/cache
-            exit 0
-          fi
-
-          # 命中后跳过 OpenWrt 工具链重复编译。
-          sed -i 's/ $(tool.*\/stamp-compile)//;' Makefile
-          sed -i 's/ $(tool.*\/stamp-install)//;' Makefile
-          if grep -E '^(prepare|world):.*\$\(tool(chain|s)?/stamp-' Makefile; then
-            echo "WARNING: toolchain stamp dependency still present"
+          # ===== [优化#2] 工具链 stamp 依赖剥离：先断言 -> 行锚定 sed -> 后复核 =====
+          # 不再使用贪婪的全文 sed：当前上游根 Makefile 中
+          #   prepare: .config $(tools/stamp-compile) $(toolchain/stamp-compile)
+          #   $(target/stamp-compile): $(toolchain/stamp-compile) $(tools/stamp-compile) ...
+          # 是唯一需要剥离的行。若上游改了布局，降级为不剥离（工具链会被重编，
+          # 构建结果仍正确），并发出醒目警告提示更新锚点。
+          if grep -qE '^prepare:.*\$\(tools/stamp-compile\)' Makefile \
+             && grep -qE '^\$\(target\/stamp-compile\):.*\$\(toolchain/stamp-compile\)' Makefile; then
+            cp Makefile /tmp/Makefile.pre-strip
+            sed -i \
+              -e '/^prepare:/ s/ \$(tools\/stamp-compile)//' \
+              -e '/^prepare:/ s/ \$(toolchain\/stamp-compile)//' \
+              -e '/^\$\(target\/stamp-compile\):/ s/ \$(toolchain\/stamp-compile)//' \
+              -e '/^\$\(target\/stamp-compile\):/ s/ \$(tools\/stamp-compile)//' \
+              Makefile
+            if cmp -s /tmp/Makefile.pre-strip Makefile; then
+              echo "::warning::sed made no changes although anchors matched; toolchain will be rebuilt"
+            elif grep -qE '^prepare:.*\$\(tool' Makefile \
+              || grep -qE '^\$\(target\/stamp-compile\):.*\$\(tool' Makefile; then
+              echo "::warning::toolchain stamp deps not fully stripped; toolchain will be rebuilt"
+            else
+              echo "Toolchain stamp dependencies stripped (verified: pre-anchor + post-check)"
+            fi
+            rm -f /tmp/Makefile.pre-strip
           else
-            echo "Toolchain stamp dependencies stripped"
+            echo "::warning::Upstream root Makefile layout changed; stamp deps NOT stripped."
+            echo "::warning::Falling back to normal build (toolchain rebuild; cache partially wasted). Update anchored sed patterns if safe."
           fi
 
           rm -rf /tmp/cache
@@ -354,7 +394,6 @@ jobs:
         run: |
           set -Eeuo pipefail
           cd openwrt
-
           # 不关闭 SHA256 校验。若旧 dl 缓存中的同名文件与新版本 hash 不一致，
           # 首次 make download 失败后清理 dl（保留 go-mod-cache 排除目录）并重试。
           if ! make download -j"$(nproc)"; then
@@ -366,7 +405,6 @@ jobs:
               exit 1
             fi
           fi
-
           find dl -path dl/go-mod-cache -prune -o -size -1024c -exec ls -l {} \;
           find dl -path dl/go-mod-cache -prune -o -size -1024c -exec rm -f {} \;
 
@@ -376,37 +414,29 @@ jobs:
           set -e
           set -o pipefail
           cd openwrt
-
           export FORCE_UNSAFE_CONFIGURE=1
-
           echo "Compiling with $(($(nproc)+1)) threads..."
           make -j$(($(nproc)+1)) || make -j1 V=s
-
           echo "status=success" >> "$GITHUB_OUTPUT"
-
           grep '^CONFIG_TARGET.*DEVICE.*=y' .config \
             | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
-
           if [[ -s DEVICE_NAME ]]; then
             echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> "$GITHUB_ENV"
           fi
-
           echo "FILE_DATE=_$(date +'%Y%m%d%H%M')" >> "$GITHUB_ENV"
 
-
-      # 保存构建缓存 (Toolchain + 指定任务 build_dir + dl → GitHub Release)
+      # 保存构建缓存 (完整 staging_dir + 指定任务 build_dir/ipk + dl → GitHub Release)
       # 单资产上限 2GiB, split 分卷后上传; 保存失败不影响构建产物 (continue-on-error)。
       - name: Save build cache (release)
         if: steps.compile.outputs.status == 'success'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CLEAN_CACHE: ${{ github.event.inputs.clean_cache }}
-          SKIP_SAVING: ${{ github.event.inputs.skip_saving }}
+          CLEAN_CACHE: ${{ github.event.inputs.clean_cache || github.event.client_payload.clean_cache || 'false' }}
+          SKIP_SAVING: ${{ github.event.inputs.skip_saving || github.event.client_payload.skip_saving || 'false' }}
         run: |
           set -e
           cd /workdir/openwrt
-
           if [ "$CLEAN_CACHE" = "true" ]; then
             echo "clean_cache=true: skip saving"; exit 0
           fi
@@ -417,9 +447,7 @@ jobs:
           rm -rf /tmp/cacheout && mkdir -p /tmp/cacheout
           shopt -s nullglob
 
-          # --- 只打包用户指定的四个耗时任务的构建目录：
-          #     golang host-compile + glib2/curl/bind compile。
-          #     其他第三方插件不进入该构建目录缓存，仍按正常流程重新构建。
+          # --- 指定任务的构建目录（golang host-compile + glib2/curl/bind compile）---
           SELECTED_BUILDS_LIST=/tmp/selected-builds.list
           : > "$SELECTED_BUILDS_LIST"
           for pattern in \
@@ -430,10 +458,19 @@ jobs:
             'build_dir/target-*/bind-*'; do
             compgen -G "$pattern" >> "$SELECTED_BUILDS_LIST" || true
           done
+          # --- [优化#4] 四个包的 ipk 产物 ---
+          # 命中缓存时 make 可能依 stamp 跳过这四个包的 compile，
+          # 但 rootfs 装配 (target/stamp-install) 需要 PACKAGE_DIR 里的 ipk，
+          # 而 PACKAGE_DIR (bin/targets/<board>/<subtarget>/packages) 不在 build_dir 内。
+          # Key 已含四包源码指纹 + .config 指纹，源码/配置变化会换新 tag，不存在旧 ipk 复用风险。
+          find bin/targets -path '*/packages/*' -type f \
+            \( -name 'glib2-*' -o -name 'golang-*' -o -name 'curl-*' -o -name 'libcurl-*' -o -name 'bind-*' \) \
+            >> "$SELECTED_BUILDS_LIST" 2>/dev/null || true
           sort -u -o "$SELECTED_BUILDS_LIST" "$SELECTED_BUILDS_LIST"
+
           if [ -s "$SELECTED_BUILDS_LIST" ]; then
             tar -I 'zstd -T0 -1' -cf /tmp/cacheout/selected-builds.tar.zst -T "$SELECTED_BUILDS_LIST"
-            echo "selected build dirs archive: $(du -h /tmp/cacheout/selected-builds.tar.zst | cut -f1)"
+            echo "selected build dirs + ipk archive: $(du -h /tmp/cacheout/selected-builds.tar.zst | cut -f1)"
             cat "$SELECTED_BUILDS_LIST"
           else
             echo "WARNING: no selected package build directories found; no selected-builds archive created"
@@ -448,11 +485,14 @@ jobs:
             echo "dl archive: $(du -h /tmp/cacheout/dl.tar.zst | cut -f1)"
           fi
 
-          # --- 仅未命中时重新打包工具链 (命中时 Release 里已有, 不动) ---
+          # --- [优化#1] 仅未命中时打包整个 staging_dir (命中时 Release 里已有, 不动)。
+          # 必须包含全部子目录: toolchain-*(交叉工具链)、host/hostpkg(host 工具)、
+          # target-*(STAGING_DIR 本体: libc 头文件、依赖包 stage 的 usr/{include,lib}、
+          # pkginfo、root-<board>)、packages/<board>(PACKAGE_DIR_ALL)。
+          # 其内容随 .config 变化，而 CONFIG_HASH 已在 Key 中，不会误复用。
           if [ "${{ steps.restore.outputs.hit }}" != "1" ]; then
-            ( cd staging_dir && ls -d host* tool* 2>/dev/null ) > /tmp/tc_list
-            tar -I 'zstd -T0 -3' -cf /tmp/cacheout/toolchain.tar.zst -C staging_dir $(cat /tmp/tc_list)
-            echo "toolchain archive: $(du -h /tmp/cacheout/toolchain.tar.zst | cut -f1)"
+            tar -I 'zstd -T0 -3' -cf /tmp/cacheout/toolchain.tar.zst -C staging_dir .
+            echo "toolchain archive (full staging_dir): $(du -h /tmp/cacheout/toolchain.tar.zst | cut -f1)"
           fi
 
           # --- 分卷 (单资产 2GiB 上限, 固定 3 位编号, 避免超过 100 卷时排序异常) ---
@@ -502,14 +542,15 @@ jobs:
                 "${ASSETS[@]}" \
                 || echo "WARNING: cache release create failed (non-fatal)"
             fi
-            echo "full cache saved (toolchain + selected package builds + dl)"
+            echo "full cache saved (staging_dir + selected package builds/ipk + dl)"
           fi
 
-          # --- 清理 7 天未被复用的旧缓存 Release (保留 7 天窗口以支持 branch 切换共存) ---
+          # --- 清理 7 天未被复用的旧缓存 Release (保留 7 天窗口以支持 branch 切换共存)
+          #     [优化#5] --limit 100: 默认分页只有 30 条, 高频构建下会漏删旧缓存
           echo "===== 清理旧缓存 Release ====="
-          gh release list -R "$GITHUB_REPOSITORY" --json tagName,createdAt \
+          gh release list -R "$GITHUB_REPOSITORY" --limit 100 --json tagName,createdAt \
             | jq -r --arg p "${CACHE_PREFIX}-" --arg cur "$CACHE_TAG" \
-                '.[] | select(.tagName | startswith($p)) | select(.tagName != $cur) | [.createdAt, .tagName] | @tsv' \
+              '.[] | select(.tagName | startswith($p)) | select(.tagName != $cur) | [.createdAt, .tagName] | @tsv' \
             | while IFS=$'\t' read -r created old_tag; do
                 age=$(( ( $(date +%s) - $(date -d "$created" +%s) ) / 86400 ))
                 if [ "$age" -ge 7 ]; then
@@ -531,20 +572,16 @@ jobs:
         if: ${{ env.UPLOAD_FIRMWARE == 'true' && steps.compile.outputs.status == 'success' && !cancelled() }}
         run: |
           set -euo pipefail
-
           mapfile -t TARGET_DIRS < <(
             find openwrt/bin/targets -mindepth 2 -maxdepth 2 -type d
           )
-
           if [[ "${#TARGET_DIRS[@]}" -ne 1 ]]; then
             echo "Expected one firmware target directory; found ${#TARGET_DIRS[@]}."
             printf '%s\n' "${TARGET_DIRS[@]}"
             exit 1
           fi
-
           cd "${TARGET_DIRS[0]}"
           rm -rf packages
-
           echo "FIRMWARE=$PWD" >> "$GITHUB_ENV"
           echo "status=success" >> "$GITHUB_OUTPUT"
 
