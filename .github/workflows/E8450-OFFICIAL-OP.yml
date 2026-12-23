@@ -24,8 +24,8 @@ on:
         default: 'false'
 
 # 避免相同分支同时运行时互相覆盖缓存 Release。
-# [优化#3] repository_dispatch 触发时 github.event.inputs 为空，
-#          必须回退到 client_payload，否则串行分组与缓存前缀会错绑到默认分支。
+# repository_dispatch 触发时 github.event.inputs 为空，
+# 必须回退到 client_payload，否则串行分组与缓存前缀会错绑到默认分支。
 concurrency:
   group: e8450-${{ github.event.inputs.branch || github.event.client_payload.branch || 'v25.12.7' }}
   cancel-in-progress: false
@@ -36,7 +36,7 @@ permissions:
 
 env:
   REPO_URL: https://github.com/openwrt/openwrt
-  # [优化#3] 三级回退: workflow_dispatch inputs -> repository_dispatch payload -> 默认
+  # 三级回退: workflow_dispatch inputs -> repository_dispatch payload -> 默认
   REPO_BRANCH: ${{ github.event.inputs.branch || github.event.client_payload.branch || 'v25.12.7' }}
   CONFIG_FILE: E8450/im2512.config
   DIY_P1_SH: E8450/diy-part-1.sh
@@ -205,13 +205,26 @@ jobs:
           echo "OpenWrt E8450 target selection verified."
 
       # 缓存 Key 在 feeds、Rust/Golang feed 和最终 .config 均就绪后计算。
-      # 只缓存指定的四个耗时任务：golang host-compile、glib2/curl/bind compile。
       #
-      # [设计说明] DIY 脚本内容不纳入 Key 是有意为之：
-      #   - diy-part-1.sh 只改 feeds 列表/源，影响面已由 feeds.conf.default 指纹覆盖；
-      #   - diy-part-4.sh 的影响面已被 Golang feed commit、Rust feed commit 与
-      #     .config 整体指纹覆盖；
-      #   - 若 DIY 脚本做出上述范围之外的改动，请用 clean_cache=true 重建缓存。
+      # ===== Key 设计（tag 构建场景）=====
+      # 1) 不含 SOURCE_COMMIT：同 tag 反复构建恒定无损失；跨 tag 升级时由
+      #    TOOLCHAIN_HASH / 指纹承担失效判断，patch release 间可复用工具链。
+      # 2) 不含完整 .config 哈希，改用"工具链相关符号指纹"(TC_CONFIG_HASH)：
+      #    增删第三方插件(CONFIG_PACKAGE_*)不改变该指纹 -> 缓存不失效。
+      #    而架构/libc/gcc/CPU 类型/优化参数变化会改变指纹 -> 正确失效。
+      # 3) dl 有 SHA256 校验兜底、四包有逐文件源码指纹，Key 收窄不影响其正确性。
+      #
+      # 运维纪律：
+      #   - 跨 major 版本升级（如 24.10 -> 25.12）必须 clean_cache=true；
+      #   - 出现"依赖解析/依赖缺失"类诡异失败时，先用 clean_cache=true 排除
+      #     残留 staging 因素再排查（增删插件后 staging_dir/target-* 会带旧包的
+      #     头文件残留，一般无害，必要时清一次）；
+      #   - 上游新增影响工具链的 config 符号且不在下面正则前缀清单内时，
+      #     手动把前缀补进正则。
+      #
+      # DIY 脚本不纳入 Key 是有意为之：diy-part-1.sh 的影响由 feed 指纹覆盖、
+      # diy-part-4.sh 的影响由 Golang/Rust feed commit 与 .config 指纹覆盖；
+      # 范围之外的改动请 clean_cache=true 重建。
       - name: Restore build cache (release)
         id: restore
         env:
@@ -225,9 +238,19 @@ jobs:
           SOURCE_COMMIT="$(git rev-parse HEAD)"
           TOOLCHAIN_HASH="$(git log --pretty=tformat:"%h" -n1 tools toolchain)"
           [ -n "$TOOLCHAIN_HASH" ] || TOOLCHAIN_HASH="$(git rev-parse --short HEAD)"
-          # 使用上游分支自带的 feeds.conf.default，不读取任何 E8450 本地覆盖文件。
-          UPSTREAM_FEEDS_HASH="$(sha256sum feeds.conf.default | awk '{print $1}')"
-          # 配置整体纳入 Key，避免目标架构、ABI、编译选项变化时误恢复旧构建目录。
+
+          # 工具链相关配置指纹：只取影响工具链/ABI/目标目录名的符号。
+          # 增删 CONFIG_PACKAGE_*（第三方插件）不会命中这些前缀 -> 缓存复用。
+          TC_CONFIG_RAW="$(
+            grep -E '^(CONFIG_(TARGET|CPU_TYPE|SOFT_FLOAT|GCC|LIBC|BINUTILS|GDB|USE_MUSL|USE_UCLIBC|USE_GLIBC|MUSL_|UCLIBC_|GLIBC_|TOOLCHAIN|BUILD_SUFFIX|EXTERNAL_TOOLCHAIN|DEVEL|BUILDBOT)|# CONFIG_(TARGET|CPU_TYPE|SOFT_FLOAT|GCC|LIBC|BINUTILS|GDB|USE_MUSL|USE_UCLIBC|USE_GLIBC|MUSL_|UCLIBC_|GLIBC_|TOOLCHAIN|BUILD_SUFFIX|EXTERNAL_TOOLCHAIN|DEVEL|BUILDBOT))' .config \
+            | LC_ALL=C sort
+          )"
+          if [ -z "$TC_CONFIG_RAW" ]; then
+            echo "::error::toolchain config fingerprint is empty; check the grep prefix list against current .config"
+            exit 1
+          fi
+          TC_CONFIG_HASH="$(printf '%s\n' "$TC_CONFIG_RAW" | sha256sum | awk '{print $1}')"
+          # 完整 .config 哈希仅用于日志排查，不参与 Key
           CONFIG_HASH="$(sha256sum .config | awk '{print $1}')"
 
           # Golang feed 由 DIY 脚本检出 27.x；必须把实际 commit 纳入 Key。
@@ -258,11 +281,11 @@ jobs:
           PACKAGE_SOURCE_HASH="$(while IFS= read -r f; do sha256sum "$f"; done < "$PACKAGE_SOURCE_LIST" | sha256sum | awk '{print $1}')"
           rm -f "$PACKAGE_SOURCE_LIST"
 
-          CACHE_TAG="${CACHE_PREFIX}-${SOURCE_COMMIT:0:12}-${TOOLCHAIN_HASH}-${UPSTREAM_FEEDS_HASH:0:12}-${CONFIG_HASH:0:12}-g${GOLANG_FEED_COMMIT:0:12}-r${RUST_FEED_COMMIT:0:12}-p${PACKAGE_SOURCE_HASH:0:12}"
-          echo "OpenWrt source commit: $SOURCE_COMMIT"
+          CACHE_TAG="${CACHE_PREFIX}-${TOOLCHAIN_HASH}-${TC_CONFIG_HASH:0:12}-g${GOLANG_FEED_COMMIT:0:12}-r${RUST_FEED_COMMIT:0:12}-p${PACKAGE_SOURCE_HASH:0:12}"
+          echo "OpenWrt source commit (log only, not in key): $SOURCE_COMMIT"
           echo "Toolchain hash: $TOOLCHAIN_HASH"
-          echo "Upstream feeds.conf.default SHA256: $UPSTREAM_FEEDS_HASH"
-          echo ".config SHA256: $CONFIG_HASH"
+          echo "Toolchain config fingerprint: $TC_CONFIG_HASH"
+          echo "Full .config SHA256 (log only): $CONFIG_HASH"
           echo "Golang feed commit: $GOLANG_FEED_COMMIT"
           echo "Rust feed commit: $RUST_FEED_COMMIT"
           echo "Selected package source hash: $PACKAGE_SOURCE_HASH"
@@ -306,7 +329,7 @@ jobs:
             exit 0
           fi
 
-          # [优化#1] target staging（staging_dir/target-*）必须随缓存恢复：
+          # target staging（staging_dir/target-*）必须随缓存恢复：
           # 它包含 libc/kernel 头文件、所有依赖包 stage 进去的 usr/{include,lib}、
           # pkginfo 与 root staging，缺失会导致命中后在深处报编译错误。
           if ! compgen -G 'staging_dir/target-*' >/dev/null; then
@@ -320,7 +343,7 @@ jobs:
           if compgen -G '/tmp/cache/selected-builds.tar.zst-*' >/dev/null; then
             if cat /tmp/cache/selected-builds.tar.zst-* | tar -I zstd -xf - -C .; then
               echo "Selected package build directories + ipk outputs restored"
-              # [优化#4] 新 clone/feeds 检出的源文件 mtime 晚于恢复的 stamp，
+              # 新 clone/feeds 检出的源文件 mtime 晚于恢复的 stamp，
               # 不统一 touch 的话 make 会认为全部过期，把恢复的构建目录重编一遍。
               # stamp 文件名内含构建变量 hash：config/版本不匹配时自动走全量重建，安全。
               shopt -s nullglob
@@ -357,12 +380,11 @@ jobs:
             fi
           fi
 
-          # ===== [优化#2] 工具链 stamp 依赖剥离：先断言 -> 行锚定 sed -> 后复核 =====
-          # 不再使用贪婪的全文 sed：当前上游根 Makefile 中
+          # ===== 工具链 stamp 依赖剥离：先断言 -> 行锚定 sed -> 后复核 =====
+          # 只处理上游根 Makefile 中已知的两行：
           #   prepare: .config $(tools/stamp-compile) $(toolchain/stamp-compile)
           #   $(target/stamp-compile): $(toolchain/stamp-compile) $(tools/stamp-compile) ...
-          # 是唯一需要剥离的行。若上游改了布局，降级为不剥离（工具链会被重编，
-          # 构建结果仍正确），并发出醒目警告提示更新锚点。
+          # 若上游改了布局，降级为不剥离（工具链会被重编，构建结果仍正确），并发出警告。
           if grep -qE '^prepare:.*\$\(tools/stamp-compile\)' Makefile \
              && grep -qE '^\$\(target\/stamp-compile\):.*\$\(toolchain/stamp-compile\)' Makefile; then
             cp Makefile /tmp/Makefile.pre-strip
@@ -458,11 +480,11 @@ jobs:
             'build_dir/target-*/bind-*'; do
             compgen -G "$pattern" >> "$SELECTED_BUILDS_LIST" || true
           done
-          # --- [优化#4] 四个包的 ipk 产物 ---
+          # --- 四个包的 ipk 产物 ---
           # 命中缓存时 make 可能依 stamp 跳过这四个包的 compile，
           # 但 rootfs 装配 (target/stamp-install) 需要 PACKAGE_DIR 里的 ipk，
           # 而 PACKAGE_DIR (bin/targets/<board>/<subtarget>/packages) 不在 build_dir 内。
-          # Key 已含四包源码指纹 + .config 指纹，源码/配置变化会换新 tag，不存在旧 ipk 复用风险。
+          # Key 已含四包源码指纹 + 工具链配置指纹，不存在旧 ipk 误复用风险。
           find bin/targets -path '*/packages/*' -type f \
             \( -name 'glib2-*' -o -name 'golang-*' -o -name 'curl-*' -o -name 'libcurl-*' -o -name 'bind-*' \) \
             >> "$SELECTED_BUILDS_LIST" 2>/dev/null || true
@@ -485,11 +507,12 @@ jobs:
             echo "dl archive: $(du -h /tmp/cacheout/dl.tar.zst | cut -f1)"
           fi
 
-          # --- [优化#1] 仅未命中时打包整个 staging_dir (命中时 Release 里已有, 不动)。
+          # --- 仅未命中时打包整个 staging_dir (命中时 Release 里已有, 不动)。
           # 必须包含全部子目录: toolchain-*(交叉工具链)、host/hostpkg(host 工具)、
           # target-*(STAGING_DIR 本体: libc 头文件、依赖包 stage 的 usr/{include,lib}、
           # pkginfo、root-<board>)、packages/<board>(PACKAGE_DIR_ALL)。
-          # 其内容随 .config 变化，而 CONFIG_HASH 已在 Key 中，不会误复用。
+          # 注意: 插件增减后复用旧 staging 会带被删包的头文件残留（一般无害）；
+          # 出现依赖解析类错误时按运维纪律 clean_cache=true 清一次。
           if [ "${{ steps.restore.outputs.hit }}" != "1" ]; then
             tar -I 'zstd -T0 -3' -cf /tmp/cacheout/toolchain.tar.zst -C staging_dir .
             echo "toolchain archive (full staging_dir): $(du -h /tmp/cacheout/toolchain.tar.zst | cut -f1)"
@@ -536,7 +559,7 @@ jobs:
             gh release delete "$CACHE_TAG" -R "$GITHUB_REPOSITORY" -y --cleanup-tag || true
             ASSETS=(toolchain.tar.zst-* selected-builds.tar.zst-* dl.tar.zst-*)
             if [ ${#ASSETS[@]} -gt 0 ]; then
-              NOTES="upstream OpenWrt source=${SOURCE_COMMIT} cache=${CACHE_TAG} date=$(date -u +%FT%TZ)"
+              NOTES="upstream OpenWrt toolchain=${TOOLCHAIN_HASH} cache=${CACHE_TAG} date=$(date -u +%FT%TZ)"
               gh release create "$CACHE_TAG" -R "$GITHUB_REPOSITORY" \
                 --title "OpenWrt build cache (E8450 upstream)" --notes "$NOTES" \
                 "${ASSETS[@]}" \
@@ -545,15 +568,17 @@ jobs:
             echo "full cache saved (staging_dir + selected package builds/ipk + dl)"
           fi
 
-          # --- 清理 7 天未被复用的旧缓存 Release (保留 7 天窗口以支持 branch 切换共存)
-          #     [优化#5] --limit 100: 默认分页只有 30 条, 高频构建下会漏删旧缓存
+          # --- 清理 30 天未被复用的旧缓存 Release ---
+          # tag 构建节奏通常长于一周, 7 天窗口会导致缓存活不到下次构建;
+          # 30 天足以覆盖 patch release 间隔与同 tag 的多轮重试。
+          # --limit 100: 默认分页只有 30 条, 会漏删更老的缓存。
           echo "===== 清理旧缓存 Release ====="
           gh release list -R "$GITHUB_REPOSITORY" --limit 100 --json tagName,createdAt \
             | jq -r --arg p "${CACHE_PREFIX}-" --arg cur "$CACHE_TAG" \
               '.[] | select(.tagName | startswith($p)) | select(.tagName != $cur) | [.createdAt, .tagName] | @tsv' \
             | while IFS=$'\t' read -r created old_tag; do
                 age=$(( ( $(date +%s) - $(date -d "$created" +%s) ) / 86400 ))
-                if [ "$age" -ge 7 ]; then
+                if [ "$age" -ge 30 ]; then
                   echo "deleting stale cache release (${age}d old): $old_tag"
                   gh release delete "$old_tag" -R "$GITHUB_REPOSITORY" -y --cleanup-tag || true
                 fi
