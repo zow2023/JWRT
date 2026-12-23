@@ -38,9 +38,9 @@ env:
   REPO_URL: https://github.com/openwrt/openwrt
   # 三级回退: workflow_dispatch inputs -> repository_dispatch payload -> 默认
   REPO_BRANCH: ${{ github.event.inputs.branch || github.event.client_payload.branch || 'v25.12.7' }}
-  CONFIG_FILE: E8450/im2512.config
+  CONFIG_FILE: E8450/25126official.config
   DIY_P1_SH: E8450/diy-part-1.sh
-  DIY_P2_SH: E8450/diy-part-4.sh
+  DIY_P2_SH: E8450/diy-part-2.sh
   UPLOAD_BIN_DIR: "false"
   UPLOAD_FIRMWARE: "true"
   UPLOAD_RELEASE: "false"
@@ -146,18 +146,6 @@ jobs:
           rm -rf feeds/packages/lang/rust/.git
           echo "RUST_FEED_COMMIT=${RUST_FEED_COMMIT}" >> "$GITHUB_ENV"
           ./scripts/feeds install -f rust
-
-      - name: Fix Rust build
-        run: |
-          set -e
-          cd openwrt
-          RUST_MAKEFILE="feeds/packages/lang/rust/Makefile"
-          if [[ -f "$RUST_MAKEFILE" ]]; then
-            echo "Disabling Rust remote CI LLVM download."
-            sed -i \
-              's/--set=llvm.download-ci-llvm=true/--set=llvm.download-ci-llvm=false/' \
-              "$RUST_MAKEFILE" || true
-          fi
 
       - name: Load custom configuration
         run: |
@@ -617,15 +605,17 @@ jobs:
           name: OpenWrt_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
           path: ${{ env.FIRMWARE }}
 
-      # 编译失败时自动保存日志
       - name: Upload compile logs on failure
-        uses: actions/upload-artifact@v4
         if: failure()
+        uses: actions/upload-artifact@v4
         with:
           name: openwrt-build-logs
           path: |
-            openwrt/logs/
-            openwrt/.config
+            ${{ github.workspace }}/workdir/openwrt/logs/
+            ${{ github.workspace }}/workdir/openwrt/.config
+          include-hidden-files: true
+          if-no-files-found: warn
+
 
       - name: Delete workflow runs
         uses: GitRML/delete-workflow-runs@main
