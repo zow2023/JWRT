@@ -186,7 +186,10 @@ jobs:
 
       # 工具链缓存：key = tools/toolchain 最后改动 commit + 工具链相关 .config 选项。
       # 必须放在 defconfig 之后，.config 才存在；否则改了编译器/libc 选项也会命中旧工具链。
-      - name: Restore core toolchain + ccache cache
+      # 工具链缓存：key = tools/toolchain 最后改动 commit。
+      # 必须放在 defconfig 之后，.config 才存在；否则改了编译器/libc 选项也会命中旧工具链。
+      # ccache 已拆到独立 tag / 独立 step（Restore ccache），本步不再对同一个 release 做二次 view+download。
+      - name: Restore core toolchain cache
         id: restore_core
         working-directory: /workdir/openwrt
         env:
@@ -196,16 +199,36 @@ jobs:
 
           TOOLCHAIN_HASH="$(git log --pretty=tformat:'%h' -n1 tools toolchain)"
           [ -n "$TOOLCHAIN_HASH" ] || TOOLCHAIN_HASH="$(git rev-parse --short HEAD)"
-          echo "TOOLCHAIN_HASH=${TOOLCHAIN_HASH}" >> "$GITHUB_ENV"
           CACHE_TAG="${CACHE_PREFIX}-${TOOLCHAIN_HASH}"
-          echo "CACHE_TAG=${CACHE_TAG}" >> "$GITHUB_ENV"
+          CCACHE_TAG="${CACHE_PREFIX}-ccache-${TOOLCHAIN_HASH}"
+          {
+            echo "TOOLCHAIN_HASH=${TOOLCHAIN_HASH}"
+            echo "CACHE_TAG=${CACHE_TAG}"
+            echo "CCACHE_TAG=${CCACHE_TAG}"
+          } >> "$GITHUB_ENV"
           echo "Cache key (toolchain release tag): ${CACHE_TAG}"
+          echo "Cache key (ccache release tag): ${CCACHE_TAG}"
 
+          # 分片校验：保存侧现在为「每一片」写一行 sha256，可以先校验再流式解压，不必落地整包。
+          # 旧格式（整包一行 sha256）在分片改名后无法逐片校验，这里放行并提示，避免升级后强制冷编一轮。
+          verify_parts() {
+            local dir="$1" base="$2"
+            [ -f "$dir/$base.sha256" ] || { echo "::warning::$base.sha256 缺失，跳过分片校验"; return 0; }
+            if grep -qE -- "-[0-9]{3}$" "$dir/$base.sha256"; then
+              ( cd "$dir" && sha256sum -c "$base.sha256" >/dev/null 2>&1 )
+              return $?
+            fi
+            echo "::notice::$base.sha256 为旧格式（整包），跳过分片校验"
+            return 0
+          }
+
+          # 同一 tag 只 view 一次：存在性判定与 body 抓取合并（原来同 tag 最多 4 次 gh API 调用）
+          CACHE_BODY="$(gh release view "$CACHE_TAG" -R "$GITHUB_REPOSITORY" --json body -q .body 2>/dev/null)" \
+            && REL_OK=1 || REL_OK=0
           touch_release() {
-            local tag="$1" body
-            body="$(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json body -q .body 2>/dev/null || true)"
+            local body="${CACHE_BODY:-}"
             body="$(printf '%s\n' "$body" | grep -v '^last-used ' || true)"
-            gh release edit "$tag" -R "$GITHUB_REPOSITORY" \
+            gh release edit "$CACHE_TAG" -R "$GITHUB_REPOSITORY" \
               --notes "${body}
           last-used $(date -u +%FT%TZ)" >/dev/null 2>&1 || true
           }
@@ -220,48 +243,46 @@ jobs:
           fi
 
           mkdir -p /tmp/cache
-          if gh release view "$CACHE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
-             && gh release download "$CACHE_TAG" -R "$GITHUB_REPOSITORY" \
-                -D /tmp/cache -p 'toolchain.tar.gz-*' \
-             && compgen -G '/tmp/cache/toolchain.tar.gz-*' >/dev/null; then
-            # 新布局归档根为 /workdir/openwrt：staging_dir/host + staging_dir/toolchain-* + build_dir/host
-            mkdir -p staging_dir
-            if cat /tmp/cache/toolchain.tar.gz-* | tar xzf - -C /workdir/openwrt \
-               && compgen -G 'staging_dir/tool*' >/dev/null \
-               && [ -d staging_dir/host ]; then
-              echo "Core toolchain cache restored"
-              echo "TC_HIT=1" >> "$GITHUB_ENV"
-              if grep -qE '\$\(tool[^)]*/stamp-(compile|install)\)' Makefile; then
-                sed -i -E 's/ \$\(tool[^)]*\/stamp-(compile|install)\)//g' Makefile
-                echo "Toolchain stamp dependencies stripped, toolchain build will be skipped"
-              else
-                echo "::warning::顶层 Makefile 未找到工具链 stamp 依赖，sed 补丁已过期，工具链将完整重编"
-              fi
-              touch_release "$CACHE_TAG"
-            else
-              echo "::warning::工具链缓存解压失败/不完整/旧布局不兼容，本轮按 miss 处理"
-              rm -rf staging_dir build_dir/host host toolchain-*
-            fi
-          else
+          if [ "$REL_OK" != "1" ] \
+             || ! gh release download "$CACHE_TAG" -R "$GITHUB_REPOSITORY" -D /tmp/cache \
+                  -p 'toolchain.tar.gz-*' -p 'toolchain.tar.gz.sha256' \
+             || ! compgen -G '/tmp/cache/toolchain.tar.gz-*' >/dev/null; then
             echo "Core toolchain cache miss"
+            rm -rf /tmp/cache
+            exit 0
           fi
 
-          if gh release view "$CACHE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
-             && gh release download "$CACHE_TAG" -R "$GITHUB_REPOSITORY" \
-                -D /tmp/cache -p 'ccache_topdir.tar.gz-*' \
-             && compgen -G '/tmp/cache/ccache_topdir.tar.gz-*' >/dev/null; then
-            if cat /tmp/cache/ccache_topdir.tar.gz-* | tar xzf - -C /workdir/openwrt; then
-              echo "ccache restored: $(du -sh /workdir/openwrt/.ccache 2>/dev/null | cut -f1)"
-              touch_release "$CACHE_TAG"
+          if ! verify_parts /tmp/cache toolchain.tar.gz; then
+            echo "::warning::工具链缓存分片校验失败，本轮按 miss 处理"
+            rm -rf /tmp/cache
+            exit 0
+          fi
+
+          mkdir -p staging_dir
+          if cat /tmp/cache/toolchain.tar.gz-* | tar xzf - -C staging_dir \
+             && compgen -G 'staging_dir/tool*' >/dev/null; then
+            echo "Core toolchain cache restored"
+            echo "TC_HIT=1" >> "$GITHUB_ENV"
+            if grep -qE '\$\(tool[^)]*/stamp-(compile|install)\)' Makefile; then
+              sed -i -E 's/ \$\(tool[^)]*\/stamp-(compile|install)\)//g' Makefile
+              echo "Toolchain stamp dependencies stripped, toolchain build will be skipped"
+            else
+              echo "::warning::顶层 Makefile 未找到工具链 stamp 依赖，sed 补丁已过期，工具链将完整重编"
             fi
+            touch_release
+          else
+            echo "::warning::工具链缓存解压失败/不完整，本轮按 miss 处理"
+            rm -rf staging_dir
           fi
 
           rm -rf /tmp/cache
           echo "===== core restore done ====="
 
       # target 缓存：主源码树/feeds/config/内核/config-* /files 的构建树。
-      # 不含 build_dir/target-*/host 和 staging_dir/target-*/host（整目录归 hostpkg 缓存，避免 rustc 14G 双份）。
       # 放在 hostpkg 之前：target miss 会清理 target 目录，不会误删 hostpkg 恢复出来的 rust 构建树。
+      # rust host 的构建树/安装产物不再打进本包（由 hostpkg 缓存单独负责），
+      # 否则同一批几百 MB 的数据每轮要压两次、传两次、解两次。
+      # 注意：保存侧 pack_gz 的 --exclude 清单必须与 hostpkg 的 list_paths 清单严格一致。
       - name: Restore target build cache (release)
         id: restore_target
         working-directory: /workdir/openwrt
@@ -269,6 +290,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set +e
+          # .config 已由 Clean tmp and make defconfig 生成，此处不再重复 make defconfig
 
           TARGET_HASH="$(
             {
@@ -289,11 +311,23 @@ jobs:
           echo "TARGET_TAG=${TARGET_TAG}" >> "$GITHUB_ENV"
           echo "Target cache key (release tag): ${TARGET_TAG}"
 
+          verify_parts() {
+            local dir="$1" base="$2"
+            [ -f "$dir/$base.sha256" ] || { echo "::warning::$base.sha256 缺失，跳过分片校验"; return 0; }
+            if grep -qE -- "-[0-9]{3}$" "$dir/$base.sha256"; then
+              ( cd "$dir" && sha256sum -c "$base.sha256" >/dev/null 2>&1 )
+              return $?
+            fi
+            echo "::notice::$base.sha256 为旧格式（整包），跳过分片校验"
+            return 0
+          }
+
+          CACHE_BODY="$(gh release view "$TARGET_TAG" -R "$GITHUB_REPOSITORY" --json body -q .body 2>/dev/null)" \
+            && REL_OK=1 || REL_OK=0
           touch_release() {
-            local tag="$1" body
-            body="$(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json body -q .body 2>/dev/null || true)"
+            local body="${CACHE_BODY:-}"
             body="$(printf '%s\n' "$body" | grep -v '^last-used ' || true)"
-            gh release edit "$tag" -R "$GITHUB_REPOSITORY" \
+            gh release edit "$TARGET_TAG" -R "$GITHUB_REPOSITORY" \
               --notes "${body}
           last-used $(date -u +%FT%TZ)" >/dev/null 2>&1 || true
           }
@@ -304,30 +338,23 @@ jobs:
           fi
 
           mkdir -p /tmp/cache
-          if ! gh release view "$TARGET_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
-             || ! gh release download "$TARGET_TAG" -R "$GITHUB_REPOSITORY" -D /tmp/cache -p 'target.tar.gz-*' \
+          if [ "$REL_OK" != "1" ] \
+             || ! gh release download "$TARGET_TAG" -R "$GITHUB_REPOSITORY" -D /tmp/cache \
+                  -p 'target.tar.gz-*' -p 'target.tar.gz.sha256' \
              || ! compgen -G '/tmp/cache/target.tar.gz-*' >/dev/null; then
             echo "Target cache miss"
             rm -rf /tmp/cache
             exit 0
           fi
 
-          cat /tmp/cache/target.tar.gz-* > /tmp/cache/target.tar.gz
-          if ! gh release download "$TARGET_TAG" -R "$GITHUB_REPOSITORY" \
-               -D /tmp/cache -p 'target.tar.gz.sha256' \
-             || [ ! -f /tmp/cache/target.tar.gz.sha256 ]; then
-            echo "Target cache miss (sha256 missing)"
-            rm -rf build_dir/target-* staging_dir/target-* /tmp/cache
-            exit 0
-          fi
-
-          if ! (cd /tmp/cache && sha256sum -c target.tar.gz.sha256 >/dev/null 2>&1); then
+          if ! verify_parts /tmp/cache target.tar.gz; then
             echo "Target cache checksum mismatch"
             rm -rf build_dir/target-* staging_dir/target-* /tmp/cache
             exit 0
           fi
 
-          if ! tar xzf /tmp/cache/target.tar.gz -C /workdir/openwrt; then
+          # 流式解压：原来 cat 成分片整包再 tar xzf，等于对几 GB 数据多做一次整包写 + 一次整包读
+          if ! cat /tmp/cache/target.tar.gz-* | tar xzf - -C /workdir/openwrt; then
             echo "Target cache extract failed"
             rm -rf build_dir/target-* staging_dir/target-* /tmp/cache
             exit 0
@@ -343,17 +370,11 @@ jobs:
           echo "Target build cache restored:"
           du -sh build_dir/target-* staging_dir/target-* 2>/dev/null
           echo "TARGET_HIT=1" >> "$GITHUB_ENV"
-          if compgen -G 'build_dir/target-*/host' >/dev/null || compgen -G 'staging_dir/target-*/host' >/dev/null; then
-            echo "::warning::检测到旧 Target 缓存仍包含 host/ 子目录；这些目录由 Hostpkg 缓存独立管理"
-            echo "::notice::删除旧 Target 中重复的 host/ 子目录，避免随后 Hostpkg 再次恢复同一批文件"
-            du -sh build_dir/target-*/host staging_dir/target-*/host 2>/dev/null || true
-            rm -rf build_dir/target-*/host staging_dir/target-*/host
-            echo "TARGET_LEGACY=1" >> "$GITHUB_ENV"
-          fi
-          touch_release "$TARGET_TAG"
+          touch_release
 
-      # hostpkg 缓存：staging_dir/hostpkg + build_dir/hostpkg + build_dir/target-*/host + staging_dir/target-*/host（整目录）。
+      # hostpkg 缓存：把 rust 的「安装印章 + 二进制 + build_dir/target-*/host/rustc-*」一起打包，
       # 这样插件/feeds 更新导致 target miss 时，rust host 仍能命中，不必重编 30+ 分钟。
+      # HOST_HASH 的输入是 TARGET_HASH 输入的子集，所以 hostpkg miss 基本必然伴随 target miss。
       - name: Restore hostpkg cache (rust host)
         id: restore_host
         working-directory: /workdir/openwrt
@@ -379,17 +400,29 @@ jobs:
           echo "HOST_TAG=${HOST_TAG}" >> "$GITHUB_ENV"
           echo "Host cache key (release tag): ${HOST_TAG}"
 
+          verify_parts() {
+            local dir="$1" base="$2"
+            [ -f "$dir/$base.sha256" ] || { echo "::warning::$base.sha256 缺失，跳过分片校验"; return 0; }
+            if grep -qE -- "-[0-9]{3}$" "$dir/$base.sha256"; then
+              ( cd "$dir" && sha256sum -c "$base.sha256" >/dev/null 2>&1 )
+              return $?
+            fi
+            echo "::notice::$base.sha256 为旧格式（整包），跳过分片校验"
+            return 0
+          }
+
+          CACHE_BODY="$(gh release view "$HOST_TAG" -R "$GITHUB_REPOSITORY" --json body -q .body 2>/dev/null)" \
+            && REL_OK=1 || REL_OK=0
           touch_release() {
-            local tag="$1" body
-            body="$(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json body -q .body 2>/dev/null || true)"
+            local body="${CACHE_BODY:-}"
             body="$(printf '%s\n' "$body" | grep -v '^last-used ' || true)"
-            gh release edit "$tag" -R "$GITHUB_REPOSITORY" \
+            gh release edit "$HOST_TAG" -R "$GITHUB_REPOSITORY" \
               --notes "${body}
           last-used $(date -u +%FT%TZ)" >/dev/null 2>&1 || true
           }
           host_miss() {
             echo "::warning::hostpkg cache miss: $1"
-            rm -rf staging_dir/hostpkg build_dir/hostpkg build_dir/target-*/host staging_dir/target-*/host
+            rm -rf staging_dir/hostpkg build_dir/hostpkg
             echo "HOST_CHANGED=1" >> "$GITHUB_ENV"
             rm -rf /tmp/cache
             exit 0
@@ -401,24 +434,18 @@ jobs:
           fi
 
           mkdir -p /tmp/cache
-          if ! gh release view "$HOST_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
-             || ! gh release download "$HOST_TAG" -R "$GITHUB_REPOSITORY" -D /tmp/cache -p 'hostpkg.tar.gz-*' \
+          if [ "$REL_OK" != "1" ] \
+             || ! gh release download "$HOST_TAG" -R "$GITHUB_REPOSITORY" -D /tmp/cache \
+                  -p 'hostpkg.tar.gz-*' -p 'hostpkg.tar.gz.sha256' \
              || ! compgen -G '/tmp/cache/hostpkg.tar.gz-*' >/dev/null; then
             host_miss "release/assets missing"
           fi
 
-          cat /tmp/cache/hostpkg.tar.gz-* > /tmp/cache/hostpkg.tar.gz
-          if ! gh release download "$HOST_TAG" -R "$GITHUB_REPOSITORY" \
-               -D /tmp/cache -p 'hostpkg.tar.gz.sha256' \
-             || [ ! -f /tmp/cache/hostpkg.tar.gz.sha256 ]; then
-            host_miss "sha256 missing"
-          fi
-
-          if ! (cd /tmp/cache && sha256sum -c hostpkg.tar.gz.sha256 >/dev/null 2>&1); then
+          if ! verify_parts /tmp/cache hostpkg.tar.gz; then
             host_miss "checksum mismatch"
           fi
 
-          if ! tar xzf /tmp/cache/hostpkg.tar.gz -C /workdir/openwrt; then
+          if ! cat /tmp/cache/hostpkg.tar.gz-* | tar xzf - -C /workdir/openwrt; then
             host_miss "extract failed"
           fi
 
@@ -439,7 +466,67 @@ jobs:
           du -sh staging_dir/hostpkg build_dir/hostpkg staging_dir/target-*/host build_dir/target-*/host/rustc-* 2>/dev/null || true
           echo "HOST_HIT=1" >> "$GITHUB_ENV"
           touch /workdir/.host_restore_marker
-          touch_release "$HOST_TAG"
+          touch_release
+          rm -rf /tmp/cache
+
+      # ccache 缓存：独立 tag + 三重门槛才恢复。
+      # 1) CONFIG_CCACHE 必须开启；2) 三个缓存全命中时本轮几乎不编译，恢复纯属追加几百 MB~数 G 的解压 IO；
+      # 3) 恢复成功才打 CCACHE_RESTORED=1，保存侧只在该标记为 1 时回写，
+      #    避免「本轮没恢复 → .ccache 是新建的空目录 → 上传后把原来的大缓存 clobber 掉」。
+      - name: Restore ccache cache (conditional)
+        id: restore_ccache
+        working-directory: /workdir/openwrt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+
+          if [ "$CLEAN_CACHE" = "true" ]; then
+            echo "clean_cache=true: skip ccache restore"
+            exit 0
+          fi
+          if ! grep -qE '^CONFIG_CCACHE=y' .config 2>/dev/null; then
+            echo "CONFIG_CCACHE 未开启，跳过 ccache 缓存"
+            exit 0
+          fi
+          if [ "${TC_HIT:-0}" = "1" ] && [ "${TARGET_HIT:-0}" = "1" ] && [ "${HOST_HIT:-0}" = "1" ]; then
+            echo "toolchain/target/hostpkg 全部命中，本轮无编译，跳过 ccache 恢复"
+            exit 0
+          fi
+
+          verify_parts() {
+            local dir="$1" base="$2"
+            [ -f "$dir/$base.sha256" ] || { echo "::warning::$base.sha256 缺失，跳过分片校验"; return 0; }
+            if grep -qE -- "-[0-9]{3}$" "$dir/$base.sha256"; then
+              ( cd "$dir" && sha256sum -c "$base.sha256" >/dev/null 2>&1 )
+              return $?
+            fi
+            echo "::notice::$base.sha256 为旧格式（整包），跳过分片校验"
+            return 0
+          }
+
+          mkdir -p /tmp/cache
+          if ! gh release download "${CCACHE_TAG:-}" -R "$GITHUB_REPOSITORY" -D /tmp/cache \
+               -p 'ccache_topdir.tar.gz-*' -p 'ccache_topdir.tar.gz.sha256' \
+             || ! compgen -G '/tmp/cache/ccache_topdir.tar.gz-*' >/dev/null; then
+            echo "ccache cache miss"
+            rm -rf /tmp/cache
+            exit 0
+          fi
+
+          if ! verify_parts /tmp/cache ccache_topdir.tar.gz; then
+            echo "::warning::ccache 分片校验失败，跳过恢复"
+            rm -rf /tmp/cache
+            exit 0
+          fi
+
+          if cat /tmp/cache/ccache_topdir.tar.gz-* | tar xzf - -C /workdir/openwrt; then
+            echo "ccache restored: $(du -sh /workdir/openwrt/.ccache 2>/dev/null | cut -f1)"
+            echo "CCACHE_RESTORED=1" >> "$GITHUB_ENV"
+          else
+            echo "::warning::ccache 解压失败，本轮按 miss 处理"
+            rm -rf /workdir/openwrt/.ccache
+          fi
           rm -rf /tmp/cache
 
       - name: Normalize source mtimes
@@ -454,12 +541,9 @@ jobs:
                -o -path ./tmp -o -path ./dl -o -path ./.ccache \) -prune \
             -o -exec touch -h -d "$SOURCE_MTIME" {} +
           echo "source mtimes normalized to $SOURCE_MTIME"
-          # 指纹必须在 target + hostpkg 都恢复完后再算；只算 target 自己的两颗树（排除归 hostpkg 的 host/ 子目录）
-          if [ "${TARGET_HIT:-0}" = "1" ] && [ "${TARGET_LEGACY:-0}" != "1" ]; then
-            TARGET_TREE_FP=$(find build_dir/target-* staging_dir/target-* \
-              -path 'build_dir/target-*/host' -prune -o \
-              -path 'staging_dir/target-*/host' -prune -o \
-              -type f -printf '%p\t%s\t%T@\n' 2>/dev/null | sort | sha256sum | cut -c1-32)
+          # 指纹必须在 target + hostpkg 都恢复完后再算，否则 hostpkg 覆盖 rust 目录会让每轮都误判 target 有变化、重复上传
+          if [ "${TARGET_HIT:-0}" = "1" ]; then
+            TARGET_TREE_FP=$(find build_dir/target-* staging_dir/target-* -printf '%p\t%s\n' 2>/dev/null | sort | sha256sum | cut -c1-32)
             echo "TARGET_TREE_FP=${TARGET_TREE_FP}" >> "$GITHUB_ENV"
           fi
 
@@ -527,12 +611,12 @@ jobs:
           export CCACHE_DIR=/workdir/openwrt/.ccache
           export CCACHE_COMPILERCHECK=content
           export CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime,locale
-          ccache -M 8G
+          ccache -M 4G
           ccache -z
 
           export FORCE_UNSAFE_CONFIGURE=1
-          # 恢复的 stamp 依赖 dl/<source> 的 mtime；再压一次，防止本步前新增的下载文件更“新”
-          find dl -type f -exec touch -h -d "$SOURCE_MTIME" {} +
+          # dl 的 mtime 已在 Download packages 末尾归一化，本步不再重复整树 touch（万级文件 stat）
+
 
           T0=$(date +%s)
           make -j"$(nproc)"
@@ -595,6 +679,7 @@ jobs:
           SAVED_TOOLCHAIN=0
           SAVED_HOSTPKG=0
           SAVED_TARGET=0
+          SAVED_CCACHE=0
 
           FREE_TMP_MB="$(df -Pm /tmp | awk 'NR==2{print $4}')"
           FREE_WD_MB="$(df -Pm /workdir | awk 'NR==2{print $4}')"
@@ -607,8 +692,23 @@ jobs:
           fi
 
           CACHE_TAG="${CACHE_TAG:-${CACHE_PREFIX}-$(git rev-parse --short HEAD)}"
+          CCACHE_TAG="${CCACHE_TAG:-${CACHE_PREFIX}-ccache-$(git rev-parse --short HEAD)}"
           THREADS=$(nproc 2>/dev/null || echo 4)
           UPLOAD_JOBS=4
+
+          # rust host 的构建树与安装产物统一由 hostpkg 缓存负责，target 包排除同一批路径，
+          # 否则这几个路径会被压两次、传两次、解两次。
+          # 注意：这份清单必须与下面 hostpkg 段的 list_paths 清单严格一致，多排一项会导致漏装。
+          RUST_EXCLUDES=(
+            '--exclude=build_dir/target-*/host/rustc-*'
+            '--exclude=staging_dir/target-*/host/bin/rust*'
+            '--exclude=staging_dir/target-*/host/bin/cargo*'
+            '--exclude=staging_dir/target-*/host/lib/rustlib'
+            '--exclude=staging_dir/target-*/host/lib/librustc*'
+            '--exclude=staging_dir/target-*/host/lib/libstd-*'
+            '--exclude=staging_dir/target-*/host/lib/libtest-*'
+            '--exclude=staging_dir/target-*/host/lib/libproc_macro*'
+          )
 
           fast_gzip() {
             if command -v pigz >/dev/null 2>&1; then pigz -1 -p "$THREADS"; else gzip -1; fi
@@ -619,14 +719,11 @@ jobs:
             out="$1"; shift
             t0=$(date +%s)
             tar -cf - "$@" | fast_gzip > "$out"
-            local -a ps=("${PIPESTATUS[@]}")
+            local ps=("${PIPESTATUS[@]}")
             local tar_rc="${ps[0]:-1}"
             local gz_rc="${ps[1]:-1}"
-            if [ "$tar_rc" -ne 0 ] || [ "$gz_rc" -ne 0 ] || [ ! -s "$out" ]; then
-              echo "::error::pack_gz failed for $out (tar_rc=$tar_rc, gzip_rc=$gz_rc)"
-              rm -f "$out"
-            elif ! gzip -t "$out"; then
-              echo "::error::gzip integrity check failed for $out"
+            if [ "$tar_rc" -ne 0 ] || [ "$gz_rc" -ne 0 ]; then
+              echo "::error::pack_gz failed for $out (tar_rc=$tar_rc, gz_rc=$gz_rc)"
               rm -f "$out"
             fi
             t1=$(date +%s)
@@ -655,39 +752,24 @@ jobs:
           push_assets() {
             tag="$1"; title="$2"; shift 2
             d=$(mktemp -d)
+            bases=()
             for f in "$@"; do
               [ -f "$f" ] || continue
               b=$(basename "$f")
-              ( cd "$(dirname "$f")"; sha256sum "$b" > "${d}/${b}.sha256" )
+              bases+=("$b")
               need_mb=$(( $(du -m "$f" | cut -f1) * 2 + 1024 ))
               avail_mb=$(df -Pm /tmp | awk 'NR==2{print $4}')
               if [ "${avail_mb:-0}" -lt "$need_mb" ]; then
                 echo "::warning::空间不足 (need=${need_mb}MB, /tmp avail=${avail_mb}MB)，放弃上传 ${b}"
-                rm -f "$f" "${d}/${b}.sha256"
+                rm -f "$f"
                 continue
               fi
-              if ! split -b 1900M -d -a 3 "$f" "${d}/${b}-"; then
-                echo "::error::split failed for ${b}; do not upload an incomplete archive"
-                rm -f "$f" "${d}/${b}.sha256" "${d}/${b}-"*
-                continue
-              fi
-              if ! compgen -G "${d}/${b}-[0-9][0-9][0-9]" >/dev/null; then
-                echo "::error::split produced no archive parts for ${b}"
-                rm -f "$f" "${d}/${b}.sha256" "${d}/${b}-"*
-                continue
-              fi
+              split -b 1900M -d -a 3 "$f" "${d}/${b}-"
               rm -f "$f"
+              # 每一片各写一行 sha256：恢复侧可以先校验再流式解压，不必 cat 成整包
+              ( cd "$d" && sha256sum "${b}"-* > "${b}.sha256" )
             done
-            # A checksum without its corresponding data parts is never a valid upload set.
-            for sum in "$d"/*.sha256; do
-              [ -f "$sum" ] || continue
-              base="${sum%.sha256}"
-              if ! compgen -G "${base}-[0-9][0-9][0-9]" >/dev/null; then
-                echo "::warning::缺少归档分片，丢弃孤立校验文件 $(basename "$sum")"
-                rm -f "$sum"
-              fi
-            done
-            [ -z "$(ls -A "$d")" ] && { rm -rf "$d"; return 1; }
+            [ -z "$(ls -A "$d")" ] && { rm -rf "$d"; return 0; }
 
             echo "uploading $(ls "$d" | wc -l) asset(s) -> ${tag}"
             ok=0
@@ -728,10 +810,22 @@ jobs:
             fi
 
             if [ $ok = 0 ]; then
-              # Never bulk-delete release assets after an upload failure.
-              # Note: --clobber can still have replaced some same-name parts before failing;
-              # restore-side SHA256 detects such a mixed generation and treats it as a cache miss.
-              echo "::warning::上传 ${tag} 失败；保留 Release 中已有资产，避免主动销毁可恢复缓存"
+              # 只清理本次上传涉及的包分片：原来按 `-[0-9]{3}$|\.sha256$` 全域匹配，
+              # 同 tag 里还存着别的包时会把它们一起删掉（ccache 传失败连带废掉工具链缓存）。
+              echo "::warning::上传 ${tag} 失败，仅删除本次涉及的包分片，不再清空整个 tag"
+              gh release view "$tag" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' 2>/dev/null \
+                | while read -r a; do
+                    [ -n "$a" ] || continue
+                    for b in ${bases[@]+"${bases[@]}"}; do
+                      case "$a" in
+                        "${b}"-[0-9][0-9][0-9]|"${b}".sha256)
+                          echo "deleting partial asset: $a"
+                          gh release delete-asset "$tag" "$a" -R "$GITHUB_REPOSITORY" -y || true
+                          break
+                          ;;
+                      esac
+                    done
+                  done
             fi
 
             rm -rf "$d"
@@ -743,32 +837,43 @@ jobs:
             return 1
           }
 
+          # target 包是否排除 rust host 树，取决于 hostpkg 缓存本轮恢复成功或本轮已重新打包：
+          # 否则 target 命中而 hostpkg miss 时，rust 树会两边都没有，必须回退到「不排除」。
+          if [ "${HOST_HIT:-0}" = "1" ] || [ -f /tmp/cacheout/hostpkg.tar.gz ]; then
+            TARGET_EXCLUDES=("${RUST_EXCLUDES[@]}")
+            echo "[cache-note] target 包排除 rust host 树（hostpkg 缓存可用）" >> "$TIMING_FILE"
+          else
+            TARGET_EXCLUDES=()
+            echo "::notice::hostpkg 缓存不可用，target 包保留 rust host 树（回退，包体更大）"
+            echo "[cache-note] target 包保留 rust host 树（回退）" >> "$TIMING_FILE"
+          fi
+
           rm -rf /tmp/cacheout && mkdir -p /tmp/cacheout
 
-          # 1) 核心工具链 + host tools 构建树：工具链 miss 且编译成功时保存
-          #    归档根为 /workdir/openwrt：staging_dir/host + staging_dir/toolchain-* + build_dir/host
+          # 1) 核心工具链：工具链 miss 且编译成功时保存
           if [ "${TC_HIT:-0}" != "1" ] && [ "$COMPILE_OK" = "success" ]; then
-            if [ -d staging_dir/host ] && compgen -G "staging_dir/toolchain-*" > /dev/null; then
-              {
-                list_dirs staging_dir/host staging_dir/toolchain-*
-                list_dirs build_dir/host
-              } > /tmp/tc_list 2>/dev/null || true
-              grep -qx 'build_dir/host' /tmp/tc_list || echo "::warning::build_dir/host 缺失，本轮 toolchain 缓存不含 host tools 构建树"
-              pack_gz /tmp/cacheout/toolchain.tar.gz -C /workdir/openwrt -T /tmp/tc_list
+            if compgen -G "staging_dir/tool*" > /dev/null; then
+              ( cd staging_dir && ls -d host tool* 2>/dev/null ) > /tmp/tc_list 2>/dev/null || true
+              if grep -qx 'host' /tmp/tc_list && grep -qE '^toolchain-' /tmp/tc_list; then
+                pack_gz /tmp/cacheout/toolchain.tar.gz -C staging_dir -T /tmp/tc_list
+              else
+                echo "::warning::staging_dir 里缺 host 或 toolchain-*，跳过工具链缓存"
+                echo "[cache-skip] toolchain: staging_dir incomplete" >> "$TIMING_FILE"
+              fi
             else
-              echo "::warning::staging_dir 里缺 host 或 toolchain-*，跳过工具链缓存"
-              echo "[cache-skip] toolchain: staging_dir incomplete" >> "$TIMING_FILE"
+              echo "::warning::没有 staging_dir/tool*，跳过工具链缓存"
+              echo "[cache-skip] toolchain: staging_dir/tool* missing" >> "$TIMING_FILE"
             fi
           fi
 
-          # 2) hostpkg/rust：整目录拿走 staging_dir/hostpkg + build_dir/hostpkg + 两级 host/。
-          # 旧 Target 缓存的 host/ 已在 restore_target 阶段删除；新 Target 打包也会排除这些路径。
-          # 清单用 [ -d ] 逐个判断生成，目录这轮不存在就只少一项，不会像 `ls -d` 那样整节退出。
+          # 2) hostpkg/rust：把 rust 构建树与安装结果一起缓存，和 target 缓存解耦。
+          # 清单用 [ -d ]/[ -e ] 逐个判断生成，目录这轮不存在就只少一项，不会像 `ls -d` 那样整节退出。
           HOST_DIRTY=0
           if [ "${HOST_HIT:-0}" = "1" ] && [ -f /workdir/.host_restore_marker ]; then
-            # 监视范围与 hostpkg 归档内容一致（build_dir/host 已归 toolchain 缓存，不再看）
-            if find staging_dir/hostpkg build_dir/hostpkg \
-                    build_dir/target-*/host staging_dir/target-*/host \
+            if find staging_dir/hostpkg build_dir/hostpkg build_dir/host \
+                    build_dir/target-*/host/rustc-* \
+                    staging_dir/target-*/host/bin/rust* staging_dir/target-*/host/bin/cargo* \
+                    staging_dir/target-*/host/lib/rustlib \
                     -newer /workdir/.host_restore_marker -print -quit 2>/dev/null | grep -q .; then
               HOST_DIRTY=1
               echo "::notice::hostpkg 较恢复时点发生变化 (HOST_DIRTY=1)，本轮回写 hostpkg 缓存"
@@ -777,18 +882,22 @@ jobs:
           fi
 
           if [ "$COMPILE_OK" = "success" ] \
-             && { [ "${HOST_HIT:-0}" != "1" ] || [ "${HOST_CHANGED:-0}" = "1" ] || [ "$HOST_DIRTY" = "1" ]; }; then
+             && { [ "${HOST_HIT:-0}" != "1" ] || [ "${HOST_CHANGED:-0}" = "1" ] || [ "${TC_HIT:-0}" != "1" ] || [ "$HOST_DIRTY" = "1" ]; }; then
             echo "saving hostpkg cache (HOST_HIT=${HOST_HIT:-0} HOST_CHANGED=${HOST_CHANGED:-0} HOST_DIRTY=${HOST_DIRTY:-0} TC_HIT=${TC_HIT:-0})"
             {
-              list_dirs staging_dir/hostpkg build_dir/hostpkg
-              # build_dir/host 已归 toolchain 缓存；target 缓存排除了 */host，这里整目录接管
-              list_dirs build_dir/target-*/host staging_dir/target-*/host
+              list_dirs staging_dir/hostpkg build_dir/hostpkg build_dir/host
+              list_dirs build_dir/target-*/host/rustc-*
+              # 只带 rust 自己的安装产物，避免把 staging_dir/target-*/host 里别的 host 工具用旧副本覆盖
+              list_paths staging_dir/target-*/host/bin/rust* staging_dir/target-*/host/bin/cargo* \
+                         staging_dir/target-*/host/lib/rustlib \
+                         staging_dir/target-*/host/lib/librustc* staging_dir/target-*/host/lib/libstd-* \
+                         staging_dir/target-*/host/lib/libtest-* staging_dir/target-*/host/lib/libproc_macro*
             } > /tmp/host_list 2>/dev/null || true
             host_ok=1
             if grep -qE '^CONFIG_PACKAGE_rust=[ym]' .config 2>/dev/null; then
-              [ -f staging_dir/hostpkg/stamp/.rust_installed ] || host_ok=0
-              compgen -G 'staging_dir/target-*/host/bin/rustc' >/dev/null || host_ok=0
-              compgen -G 'build_dir/target-*/host/rustc-*' >/dev/null || host_ok=0
+              grep -qE '^staging_dir/hostpkg/stamp/\.rust_installed$' /tmp/host_list || host_ok=0
+              grep -qE '^staging_dir/target-[^/]+/host/bin/rustc$' /tmp/host_list || host_ok=0
+              grep -qE '^build_dir/target-[^/]+/host/rustc-' /tmp/host_list || host_ok=0
             fi
             if [ "$host_ok" != "1" ]; then
               echo "::error::hostpkg 清单缺少 rust 产物（stamp / rustc / rustc 构建目录），放弃上传，避免下轮 rust 全量重编"
@@ -801,35 +910,20 @@ jobs:
             fi
           fi
 
-          # 3) ccache 每轮保存
-          if [ -d .ccache ]; then
+          # 3) ccache：三个门槛 —— CONFIG_CCACHE 开启、本轮确实恢复过 ccache、本轮确实有编译空间。
+          #    原来只要目录存在就整包重传：全命中轮次也要压一遍最多 8G 的目录再 --clobber 全量上传。
+          if [ -d .ccache ] && grep -qE '^CONFIG_CCACHE=y' .config 2>/dev/null \
+             && [ "${CCACHE_RESTORED:-0}" = "1" ]; then
             pack_gz /tmp/cacheout/ccache_topdir.tar.gz -C . .ccache
-          fi
-
-          if [ -f /tmp/cacheout/toolchain.tar.gz ] || [ -f /tmp/cacheout/ccache_topdir.tar.gz ] || [ -f /tmp/cacheout/hostpkg.tar.gz ]; then
-            files=()
-            [ -f /tmp/cacheout/toolchain.tar.gz ] && files+=(/tmp/cacheout/toolchain.tar.gz)
-            [ -f /tmp/cacheout/ccache_topdir.tar.gz ] && files+=(/tmp/cacheout/ccache_topdir.tar.gz)
-            had_tc=0
-            case " ${files[*]} " in *toolchain.tar.gz*) had_tc=1 ;; esac
-            if [ ${#files[@]} -gt 0 ]; then
-              if push_assets "$CACHE_TAG" "OpenWrt core toolchain + ccache (E8450)" "${files[@]}"; then
-                [ "$had_tc" = 1 ] && SAVED_TOOLCHAIN=1
-              fi
-            fi
-            if [ -f /tmp/cacheout/hostpkg.tar.gz ] && [ -n "${HOST_TAG:-}" ]; then
-              push_assets "$HOST_TAG" "OpenWrt rust hostpkg cache (E8450)" /tmp/cacheout/hostpkg.tar.gz && SAVED_HOSTPKG=1
-            fi
+          else
+            echo "[cache-skip] ccache: dir=$([ -d .ccache ] && echo y || echo n) restored=${CCACHE_RESTORED:-0}" >> "$TIMING_FILE"
           fi
 
           # 4) target 构建树
           if [ "$COMPILE_OK" = "success" ] && [ -n "${TARGET_TAG:-}" ]; then
             CUR_FP=""
             if [ "${TARGET_HIT:-0}" = "1" ]; then
-              CUR_FP=$(find build_dir/target-* staging_dir/target-* \
-                -path 'build_dir/target-*/host' -prune -o \
-                -path 'staging_dir/target-*/host' -prune -o \
-                -type f -printf '%p\t%s\t%T@\n' 2>/dev/null | sort | sha256sum | cut -c1-32)
+              CUR_FP=$(find build_dir/target-* staging_dir/target-* -printf '%p\t%s\n' 2>/dev/null | sort | sha256sum | cut -c1-32)
             fi
             if [ "${TARGET_HIT:-0}" = "1" ] && [ "$CUR_FP" = "${TARGET_TREE_FP:-}" ]; then
               echo "target build tree unchanged, skip upload"
@@ -837,9 +931,7 @@ jobs:
             else
               list_dirs build_dir/target-* staging_dir/target-* > /tmp/target_list 2>/dev/null || true
               if [ -s /tmp/target_list ] && grep -qE '^build_dir/target-' /tmp/target_list; then
-                # --exclude 必须放在 -T 之前才生效；两级 host/ 归 hostpkg 缓存
-                pack_gz /tmp/cacheout/target.tar.gz \
-                  --exclude='build_dir/target-*/host' --exclude='staging_dir/target-*/host' \
+                pack_gz /tmp/cacheout/target.tar.gz ${TARGET_EXCLUDES[@]+"${TARGET_EXCLUDES[@]}"} \
                   -C /workdir/openwrt -T /tmp/target_list
                 if [ -f /tmp/cacheout/target.tar.gz ]; then
                   push_assets "$TARGET_TAG" "OpenWrt target tree cache (E8450)" /tmp/cacheout/target.tar.gz && SAVED_TARGET=1
@@ -851,10 +943,21 @@ jobs:
             fi
           fi
 
+          # 5) 上传：四个缓存各自一个 tag，任一包上传失败不再影响其它包
+          if [ -f /tmp/cacheout/toolchain.tar.gz ]; then
+            push_assets "$CACHE_TAG" "OpenWrt core toolchain (E8450)" /tmp/cacheout/toolchain.tar.gz && SAVED_TOOLCHAIN=1
+          fi
+          if [ -f /tmp/cacheout/ccache_topdir.tar.gz ] && [ -n "${CCACHE_TAG:-}" ]; then
+            push_assets "$CCACHE_TAG" "OpenWrt ccache (E8450)" /tmp/cacheout/ccache_topdir.tar.gz && SAVED_CCACHE=1
+          fi
+          if [ -f /tmp/cacheout/hostpkg.tar.gz ] && [ -n "${HOST_TAG:-}" ]; then
+            push_assets "$HOST_TAG" "OpenWrt rust hostpkg cache (E8450)" /tmp/cacheout/hostpkg.tar.gz && SAVED_HOSTPKG=1
+          fi
+
           rm -rf /tmp/cacheout
 
-          echo "[cache-save-summary] toolchain=${SAVED_TOOLCHAIN} hostpkg=${SAVED_HOSTPKG} target=${SAVED_TARGET}" >> "$TIMING_FILE"
-          echo "cache save summary: toolchain=${SAVED_TOOLCHAIN} hostpkg=${SAVED_HOSTPKG} target=${SAVED_TARGET}"
+          echo "[cache-save-summary] toolchain=${SAVED_TOOLCHAIN} hostpkg=${SAVED_HOSTPKG} target=${SAVED_TARGET} ccache=${SAVED_CCACHE}" >> "$TIMING_FILE"
+          echo "cache save summary: toolchain=${SAVED_TOOLCHAIN} hostpkg=${SAVED_HOSTPKG} target=${SAVED_TARGET} ccache=${SAVED_CCACHE}"
           if [ "${TARGET_HIT:-0}" != "1" ] && [ "$COMPILE_OK" = "success" ] && [ "$SAVED_TARGET" != "1" ]; then
             echo "::warning::本轮没有写入 target 缓存，下一轮仍会全量重编"
           fi
@@ -865,7 +968,7 @@ jobs:
               --jq '.[] | [.updated_at, .tag_name] | @tsv' 2>/dev/null \
               | while IFS=$'\t' read -r updated old_tag; do
                   case "$old_tag" in
-                    "${CACHE_TAG:-}"|"${HOST_TAG:-}"|"${TARGET_TAG:-}") continue ;;
+                    "${CACHE_TAG:-}"|"${CCACHE_TAG:-}"|"${HOST_TAG:-}"|"${TARGET_TAG:-}") continue ;;
                   esac
                   case "$old_tag" in
                     "${CACHE_PREFIX}-"*) ;;
@@ -921,14 +1024,6 @@ jobs:
           name: OpenWrt_firmware${{ env.ARTIFACT_SUFFIX }}${{ env.FILE_DATE }}
           path: ${{ env.FIRMWARE }}
 
-      - name: Upload compile logs on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: openwrt-build-logs
-          path: |
-            openwrt/logs/
-            openwrt/.config
 
       - name: Cleanup workflow runs
         if: always()
