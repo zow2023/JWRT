@@ -57,39 +57,36 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: 优化环境与清理磁盘空间
+      - name: Optimize environment and clear disk space
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
-          set -e
-          echo "Cleaning Docker..."
-          docker system prune -a -f --volumes || true
-          echo "Removing unused SDKs..."
-          sudo rm -rf \
-            /usr/share/dotnet \
-            /usr/local/lib/android \
-            /usr/share/swift \
-            /opt/ghc \
-            /opt/hostedtoolcache/CodeQL \
-            /opt/az \
-            /usr/local/share/boost \
-            /usr/share/gradle \
-            /opt/microsoft
+          set -euo pipefail
+
+          echo "Removing unused SDKs and updating apt index in parallel..."
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /usr/share/swift \
+            /opt/ghc /opt/hostedtoolcache/CodeQL /opt/az /usr/local/share/boost \
+            /usr/share/gradle /opt/microsoft &
+          RM_PID=$!
+          sudo -E apt-get -qq update &
+          APT_PID=$!
+          wait "$RM_PID" "$APT_PID"
+
           echo "Installing dependencies..."
-          sudo -E apt-get -qq update
           sudo -E apt-get -qq install -y --no-install-recommends \
+            -o Acquire::Retries=3 \
             build-essential clang llvm flex bison g++ gawk gcc-multilib g++-multilib \
             gettext git libncurses-dev libssl-dev dos2unix dwarves quilt jq ninja-build ccache \
             python3-setuptools rsync swig unzip zlib1g-dev file wget xsltproc zip zstd
-          echo "Cleaning apt..."
-          sudo -E apt-get -qq clean
-          sudo rm -rf /var/lib/apt/lists/*
+
           echo "Setting timezone..."
           sudo ln -sf "/usr/share/zoneinfo/${TZ}" /etc/localtime
           echo "${TZ}" | sudo tee /etc/timezone >/dev/null
+
           echo "Creating workdir..."
           sudo mkdir -p /workdir
           sudo chown "$USER":"$(id -gn)" /workdir
+
 
       # 保留完整提交历史以支持路径过滤；blob:none 按需取文件内容，降低克隆耗时。
       - name: Clone source code
