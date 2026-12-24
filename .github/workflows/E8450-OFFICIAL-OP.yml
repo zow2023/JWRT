@@ -313,15 +313,17 @@ jobs:
             rm -rf staging_dir build_dir/host build_dir/hostpkg build_dir/toolchain-* /tmp/cache; exit 0
           fi
       
-          # ---------- Rust host 专项校验（你特别要求保障的部分）----------
-          rust_ok=1
-          for f in staging_dir/hostpkg/bin/rustc staging_dir/hostpkg/bin/cargo; do
-            [ -e "$f" ] || { echo "::warning::rust host binary missing in cache: $f"; rust_ok=0; }
-          done
-          compgen -G 'build_dir/hostpkg/rust-*' >/dev/null \
-            || { echo "::warning::build_dir/hostpkg/rust-* missing in cache (rust host will rebuild)"; rust_ok=0; }
-          compgen -G 'staging_dir/hostpkg/stamp/.rust*' >/dev/null || true
-          [ "$rust_ok" = "1" ] && echo "Rust host toolchain artifacts restored OK (rustc/cargo + build_dir)"
+          # ---------- Rust host 专项校验----------
+          # AUTOREMOVE=y 会清理 build_dir/hostpkg/<pkg>-*，build_dir 存在与否不可作为依据；
+          # rustc/cargo 安装路径因包版本而异，用 find 在 staging_dir 内动态定位。
+          RUSTC_PATH="$(find staging_dir -type f -name rustc 2>/dev/null | head -n1 || true)"
+          CARGO_PATH="$(find staging_dir -type f -name cargo 2>/dev/null | head -n1 || true)"
+          if [ -n "$RUSTC_PATH" ] && [ -n "$CARGO_PATH" ]; then
+            echo "Rust host artifacts restored OK: rustc=${RUSTC_PATH}"
+            echo "                                  cargo=${CARGO_PATH}"
+          else
+            echo "::warning::rust host binaries not found in restored staging_dir (rust host will rebuild)"
+          fi
       
           # ---------- target builds 归档 = build_dir/target-* + bin/targets/*/packages ----------
           if compgen -G '/tmp/cache/target-builds.tar.zst-*' >/dev/null; then
@@ -356,6 +358,12 @@ jobs:
           # 恢复产物统一为 2020-01-02，严格晚于源码归一的 2020-01-01；
           # 同批文件 mtime 相等时 make 判定 up-to-date，避免 fractional-second 误判重编
           find build_dir staging_dir -exec touch -h -d '@1577923200' {} + 2>/dev/null || true
+          # host stamp 快照：用于 Save 阶段精准检测"是否新装了 host 工具"
+          find staging_dir/host/stamp staging_dir/hostpkg/stamp -type f -printf '%f\n' 2>/dev/null \
+            | LC_ALL=C sort > /tmp/host-stamp-restore.txt
+          # dl 内容快照（路径+大小）：用于 Save 阶段输出差异清单
+          find dl -path 'dl/go-mod-cache' -prune -o -type f -size +1023c -printf '%P %s\n' 2>/dev/null \
+            | LC_ALL=C sort > /tmp/dl-snapshot-restore.txt
           # 本轮变更检测 marker（Save 步骤用 find -newer 判断是否需要刷新归档）
           touch /tmp/.cache_restore_marker
       
@@ -417,7 +425,7 @@ jobs:
 
 
       #   toolchain 归档   = staging_dir/* + build_dir/{host,hostpkg,toolchain-*}（含 rust/golang host）
-      #   target-builds    = build_dir/target-* + bin/targets/*/packages（ipk）
+      #   target-builds    = build_dir/target-* + bin/targets/*/packages（apk）
       #   dl               = 下载缓存（指纹判断是否变化）
       # 命中轮次: 仅当本轮确有产物更新时增量刷新对应归档; 纯 no-op 构建不上传任何大资产。
       - name: Save build cache (release)
@@ -438,32 +446,34 @@ jobs:
           HIT="${{ steps.restore.outputs.hit }}"
     
           # ================= 1. 变化检测 =================
-          # 未命中 -> 两类归档都全量创建;
-          # 命中轮 -> 用 find -newer marker 检测本轮是否真的产生了新产物,
-          #           只有确实变化才重新打包上传, 避免每次 no-op 构建传输数 GB。
           NEED_TC_SAVE=0
           NEED_TARGET_SAVE=0
           if [ "$HIT" != "1" ]; then
             NEED_TC_SAVE=1
             NEED_TARGET_SAVE=1
-          elif [ -f /tmp/.cache_restore_marker ]; then
-            if find staging_dir build_dir/host build_dir/hostpkg build_dir/toolchain-* \
-                -newer /tmp/.cache_restore_marker -print -quit 2>/dev/null | grep -q .; then
+          elif [ -f /tmp/host-stamp-restore.txt ]; then
+            # toolchain 刷新判定：不再用 mtime 扫描 staging/build_dir，对比 host stamp 集合快照——只有"新增/减少 stamp"（真装/卸了 host 工具）才刷新
+            find staging_dir/host/stamp staging_dir/hostpkg/stamp -type f -printf '%f\n' 2>/dev/null \
+              | LC_ALL=C sort > /tmp/host-stamp-now.txt
+            if ! diff -q /tmp/host-stamp-restore.txt /tmp/host-stamp-now.txt >/dev/null 2>&1; then
               NEED_TC_SAVE=1
-              echo "host/staging outputs changed in this run; will refresh toolchain archive"
+              echo "host tool set changed this run; will refresh toolchain archive. Stamp diff:"
+              diff /tmp/host-stamp-restore.txt /tmp/host-stamp-now.txt | head -n 20 || true
             fi
-            if compgen -G 'build_dir/target-*' >/dev/null; then
-              if find build_dir/target-* bin/targets \
-                  -newer /tmp/.cache_restore_marker -print -quit 2>/dev/null | grep -q .; then
-                NEED_TARGET_SAVE=1
-                echo "target build outputs changed in this run; will refresh target-builds archive"
-              fi
+          fi
+          if [ "$HIT" != "1" ]; then
+            NEED_TARGET_SAVE=1
+          elif compgen -G 'build_dir/target-*' >/dev/null; then
+            # 检测同样排除 root-*（rootfs 组装目录每轮必重建，mtime 必变），
+            # 否则排除 root 后检测仍会每轮触发刷新
+            if find build_dir/target-* bin/targets -path '*/root-*' -prune -o \
+                -newer /tmp/.cache_restore_marker -print -quit 2>/dev/null | grep -q .; then
+              NEED_TARGET_SAVE=1
+              echo "target build outputs changed in this run; will refresh target-builds archive"
             fi
           fi
     
           # ================= 2. toolchain 归档 =================
-          # 未命中全量创建; 命中轮若新增了 host 工具(如新插件引入 node/golang host)、
-          # 新库 stage 进 staging_dir/target-* 等, 也刷新归档, 避免下一轮反复重编。
           if [ "$NEED_TC_SAVE" = "1" ]; then
             TC_ARGS=(staging_dir)
             for d in build_dir/host build_dir/hostpkg build_dir/toolchain-*; do
@@ -475,10 +485,13 @@ jobs:
               > /tmp/cacheout/toolchain.tar.zst.sha256
             echo "toolchain archive (staging + host/hostpkg/toolchain build dirs) created/refreshed:"
             ls -lh /tmp/cacheout/toolchain.tar.zst-*
+            #归档内容自检：确认 rustc/cargo 真的进了归档（闭环 rust 误报问题）
+            cat /tmp/cacheout/toolchain.tar.zst-* | tar -tf - 2>/dev/null \
+              | grep -E '/bin/rustc$|/bin/cargo$' | head -n 5 \
+              || echo "::notice::rustc/cargo not present in toolchain archive (expected if never built)"
           fi
     
           # ================= 3. target-builds 归档 =================
-          # = build_dir/target-* (全部 target 包构建目录) + bin/targets/*/packages (ipk)
           if [ "$NEED_TARGET_SAVE" = "1" ]; then
             : > /tmp/target-builds.list
             for d in build_dir/target-*; do [ -d "$d" ] && echo "$d" >> /tmp/target-builds.list; done
@@ -486,7 +499,9 @@ jobs:
               find bin/targets -path '*/packages/*' -type f >> /tmp/target-builds.list 2>/dev/null || true
             fi
             if [ -s /tmp/target-builds.list ]; then
-              tar -cf - -T /tmp/target-builds.list | zstd -T0 -1 | \
+              # 打包时排除 rootfs 组装目录 root-*（每轮必重建、占数 GB），
+              # 恢复后 make 会自动重建它，排除无副作用
+              tar -cf - --exclude='*/root-*' -T /tmp/target-builds.list | zstd -T0 -1 | \
                 split -b 1900M -d -a 3 - /tmp/cacheout/target-builds.tar.zst-
               printf '%s -\n' "$(cat /tmp/cacheout/target-builds.tar.zst-* | sha256sum | awk '{print $1}')" \
                 > /tmp/cacheout/target-builds.tar.zst.sha256
@@ -499,13 +514,17 @@ jobs:
           fi
     
           # ================= 4. dl 归档 =================
-          # 指纹排除 <1KB 文件与 go-mod-cache, 与 Download 步骤的清理逻辑严格互补,
-          # 保证恢复后 make download 前后的指纹计算结果一致, 不再重复上传。
           if [ -d dl ]; then
             DL_FINGERPRINT="$(find dl -path 'dl/go-mod-cache' -prune -o -type f -size +1023c -print0 \
               | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum | awk '{print $1}')"
             printf '%s\n' "$DL_FINGERPRINT" > /tmp/cacheout/dl.fingerprint
             if [ "$DL_FINGERPRINT" != "${RESTORED_DL_FINGERPRINT:-}" ]; then
+              # 输出差异清单：定位 dl 每轮漂移的真凶（哪些文件新增/消失/变化）
+              find dl -path 'dl/go-mod-cache' -prune -o -type f -size +1023c -printf '%P %s\n' 2>/dev/null \
+                | LC_ALL=C sort > /tmp/dl-snapshot-save.txt
+              echo "===== dl diff (path size) ====="
+              diff /tmp/dl-snapshot-restore.txt /tmp/dl-snapshot-save.txt | head -n 60 || true
+              echo "===== end dl diff ====="
               tar --exclude='dl/go-mod-cache' -C . -cf - dl | zstd -T0 -1 | \
                 split -b 1900M -d -a 3 - /tmp/cacheout/dl.tar.zst-
               echo "dl changed; archive generated (fingerprint=${DL_FINGERPRINT})"
@@ -533,8 +552,6 @@ jobs:
             done
           }
     
-          # 替换某类资产的分卷: clobber 同名 + 删除分卷数量减少后残留的旧分卷
-          # pattern 需精确锚定, 避免分卷 pattern 误匹配到 .sha256 sidecar
           replace_asset_volumes() {
             local tag="$1" pattern="$2"; shift 2
             local old a f found
@@ -556,7 +573,6 @@ jobs:
     
           # ================= 6. 写入 Release =================
           if [ "$HIT" = "1" ]; then
-            # ---- 增量更新: 只动本轮真正变化的资产 ----
             if [ "$NEED_TC_SAVE" = "1" ]; then
               replace_asset_volumes "$CACHE_TAG" 'toolchain\.tar\.zst-[0-9]' toolchain.tar.zst-*
               replace_asset_volumes "$CACHE_TAG" 'toolchain\.tar\.zst\.sha256' toolchain.tar.zst.sha256
@@ -575,7 +591,6 @@ jobs:
               --notes "$(printf '%s\nlast-used=%s' "$BASE_NOTES" "$(date -u +%FT%TZ)")" || true
             echo "cache release updated incrementally"
           else
-            # ---- 未命中: 删旧 tag 重建, 上传全部资产 ----
             gh release delete "$CACHE_TAG" -R "$GITHUB_REPOSITORY" -y --cleanup-tag || true
             EXISTING=()
             for a in toolchain.tar.zst-* toolchain.tar.zst.sha256 \
@@ -590,8 +605,7 @@ jobs:
             echo "full cache saved (staging + host/toolchain/target build dirs + dl)"
           fi
     
-          # ================= 7. 清理 30 天未使用的旧缓存 Release =================
-          # 命中时 release notes 的 last-used 已更新, 清理时优先按 last-used 判断
+          # ================= 7. 清理 30 天旧缓存 =================
           echo "===== 清理旧缓存 Release ====="
           gh release list -R "$GITHUB_REPOSITORY" --limit 100 --json tagName,createdAt \
             | jq -r --arg p "${CACHE_PREFIX}-" --arg cur "$CACHE_TAG" \
