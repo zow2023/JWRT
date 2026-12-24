@@ -205,16 +205,16 @@ jobs:
           fi
           mkdir -p "$CCACHE_DIR"
           echo "CCACHE_DIR=${CCACHE_DIR}" >> "$GITHUB_ENV"
-          echo "===== ImmortalWrt target preflight ====="
+          echo "===== ImmortalWrt Predator W6 target preflight ====="
           grep -E '^CONFIG_TARGET_(mediatek|mediatek_filogic)=y' .config || true
-          grep -iE '^CONFIG_TARGET_.*DEVICE_.*(predator.*w6|w6.*predator)=y$' .config || true
+          grep -iE '^CONFIG_TARGET_.*DEVICE_.*acer_predator-w6=y$' .config || true
           if ! grep -q '^CONFIG_TARGET_mediatek=y' .config \
              || ! grep -q '^CONFIG_TARGET_mediatek_filogic=y' .config \
-             || ! grep -qiE '^CONFIG_TARGET_.*DEVICE_.*(predator.*w6|w6.*predator)=y$' .config; then
-            echo "::error::The supplied config did not select the MediaTek Filogic Predator W6 device. Check ${CONFIG_FILE} and DIY scripts for compatibility with ${REPO_BRANCH}."
+             || ! grep -qiE '^CONFIG_TARGET_.*DEVICE_.*acer_predator-w6=y$' .config; then
+            echo "::error::The supplied config did not select the MediaTek Filogic Acer Predator W6 device. Check ${CONFIG_FILE} and DIY scripts for compatibility with ${REPO_BRANCH}."
             exit 1
           fi
-          echo "Predator W6 target selection verified."
+          echo "Acer Predator W6 target selection verified."
 
       
       - name: Restore build cache (release)
@@ -338,7 +338,10 @@ jobs:
             fi
           fi
           if [ -f /tmp/cache/dl.fingerprint ]; then
-            echo "RESTORED_DL_FINGERPRINT=$(cat /tmp/cache/dl.fingerprint)" >> "$GITHUB_ENV"
+            RESTORED_DL_FINGERPRINT="$(find dl \( -path 'dl/go-mod-cache' -o -path 'dl/cargo/.global-cache' \) -prune \
+              -o -type f -size +1023c -print0 \
+              | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum | awk '{print $1}')"
+            echo "RESTORED_DL_FINGERPRINT=$RESTORED_DL_FINGERPRINT" >> "$GITHUB_ENV"
           fi
       
           # ---------- 时间戳归一（关键可靠性设计）----------
@@ -349,8 +352,13 @@ jobs:
           find staging_dir/host/stamp staging_dir/hostpkg/stamp -type f -printf '%f\n' 2>/dev/null \
             | LC_ALL=C sort > /tmp/host-stamp-restore.txt
           # dl 内容快照（路径+大小）：用于 Save 阶段输出差异清单
-          find dl -path 'dl/go-mod-cache' -prune -o -type f -size +1023c -print0 \
-            | LC_ALL=C sort -z | xargs -0 -r sha256sum > /tmp/dl-hash-restore.txt
+          find dl \( -path 'dl/go-mod-cache' -o -path 'dl/cargo/.global-cache' \) -prune \
+            -o -type f -size +1023c -print0 \
+            | LC_ALL=C sort -z | xargs -0 -r sha256sum > /tmp/dl-hash-restore.txt 
+          # 包产物内容快照：只快照 packages 目录（真实包输出），不依赖 mtime
+          find bin/targets -path '*/packages/*' -type f -print0 2>/dev/null \
+            | LC_ALL=C sort -z | xargs -0 -r sha256sum > /tmp/pkg-hash-restore.txt
+
           # 本轮变更检测 marker（Save 步骤用 find -newer 判断是否需要刷新归档）
           touch /tmp/.cache_restore_marker
       
@@ -450,13 +458,13 @@ jobs:
           fi
           if [ "$HIT" != "1" ]; then
             NEED_TARGET_SAVE=1
-          elif [ -f /tmp/.cache_restore_marker ]; then
-            # 检测信号换成"ipk 更新"：固件重做/root 重建不再误触发，
-            # 只有真实新编/重编包（apk mtime 更新）才刷新 target-builds 归档
-            if find bin/targets -path '*/packages/*' -type f \
-                -newer /tmp/.cache_restore_marker -print -quit 2>/dev/null | grep -q .; then
+          elif [ -f /tmp/pkg-hash-restore.txt ]; then
+            find bin/targets -path '*/packages/*' -type f -print0 2>/dev/null \
+              | LC_ALL=C sort -z | xargs -0 -r sha256sum > /tmp/pkg-hash-save.txt
+            if ! diff -q /tmp/pkg-hash-restore.txt /tmp/pkg-hash-save.txt >/dev/null 2>&1; then
               NEED_TARGET_SAVE=1
-              echo "new/updated apk(s) detected; will refresh target-builds archive"
+              echo "package outputs changed (content-level); will refresh target-builds archive. Diff:"
+              diff /tmp/pkg-hash-restore.txt /tmp/pkg-hash-save.txt | head -n 30 || true
             fi
           fi
     
@@ -500,19 +508,24 @@ jobs:
             rm -f /tmp/target-builds.list
           fi
     
-          # ================= 4. dl 归档 =================
+                # ================= 4. dl 归档 =================
           if [ -d dl ]; then
-            DL_FINGERPRINT="$(find dl -path 'dl/go-mod-cache' -prune -o -type f -size +1023c -print0 \
+            # Save 指纹计算——排除集合必须与 Restore 侧一致
+            DL_FINGERPRINT="$(find dl \( -path 'dl/go-mod-cache' -o -path 'dl/cargo/.global-cache' \) -prune \
+              -o -type f -size +1023c -print0 \
               | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum | awk '{print $1}')"
             printf '%s\n' "$DL_FINGERPRINT" > /tmp/cacheout/dl.fingerprint
             if [ "$DL_FINGERPRINT" != "${RESTORED_DL_FINGERPRINT:-}" ]; then
-              # 输出差异清单：定位 dl 每轮漂移的真凶（哪些文件新增/消失/变化）
-              find dl -path 'dl/go-mod-cache' -prune -o -type f -size +1023c -print0 \
+              # save 时 hash 快照——同一排除集合
+              find dl \( -path 'dl/go-mod-cache' -o -path 'dl/cargo/.global-cache' \) -prune \
+                -o -type f -size +1023c -print0 \
                 | LC_ALL=C sort -z | xargs -0 -r sha256sum > /tmp/dl-hash-save.txt
               echo "===== dl diff (content-level) ====="
               diff /tmp/dl-hash-restore.txt /tmp/dl-hash-save.txt | head -n 60 || true
               echo "===== end dl diff ====="
-              tar --exclude='dl/go-mod-cache' -C . -cf - dl | zstd -T0 -1 | \
+              # tar 归档——被排除的文件不打进归档
+              tar --exclude='dl/go-mod-cache' --exclude='dl/cargo/.global-cache' \
+                -C . -cf - dl | zstd -T0 -1 | \
                 split -b 1900M -d -a 3 - /tmp/cacheout/dl.tar.zst-
               echo "dl changed; archive generated (fingerprint=${DL_FINGERPRINT})"
             else
@@ -520,9 +533,6 @@ jobs:
               rm -f /tmp/cacheout/dl.fingerprint
             fi
           fi
-    
-          cd /tmp/cacheout
-          ls -lh
     
           # ================= 5. 上传工具 =================
           upload_with_retry() {
