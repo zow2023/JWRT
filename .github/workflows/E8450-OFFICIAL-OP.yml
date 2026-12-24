@@ -362,8 +362,8 @@ jobs:
           find staging_dir/host/stamp staging_dir/hostpkg/stamp -type f -printf '%f\n' 2>/dev/null \
             | LC_ALL=C sort > /tmp/host-stamp-restore.txt
           # dl 内容快照（路径+大小）：用于 Save 阶段输出差异清单
-          find dl -path 'dl/go-mod-cache' -prune -o -type f -size +1023c -printf '%P %s\n' 2>/dev/null \
-            | LC_ALL=C sort > /tmp/dl-snapshot-restore.txt
+          find dl -path 'dl/go-mod-cache' -prune -o -type f -size +1023c -print0 \
+            | LC_ALL=C sort -z | xargs -0 -r sha256sum > /tmp/dl-hash-restore.txt
           # 本轮变更检测 marker（Save 步骤用 find -newer 判断是否需要刷新归档）
           touch /tmp/.cache_restore_marker
       
@@ -463,13 +463,13 @@ jobs:
           fi
           if [ "$HIT" != "1" ]; then
             NEED_TARGET_SAVE=1
-          elif compgen -G 'build_dir/target-*' >/dev/null; then
-            # 检测同样排除 root-*（rootfs 组装目录每轮必重建，mtime 必变），
-            # 否则排除 root 后检测仍会每轮触发刷新
-            if find build_dir/target-* bin/targets -path '*/root-*' -prune -o \
+          elif [ -f /tmp/.cache_restore_marker ]; then
+            # 检测信号换成"ipk 更新"：固件重做/root 重建不再误触发，
+            # 只有真实新编/重编包（apk mtime 更新）才刷新 target-builds 归档
+            if find bin/targets -path '*/packages/*' -type f \
                 -newer /tmp/.cache_restore_marker -print -quit 2>/dev/null | grep -q .; then
               NEED_TARGET_SAVE=1
-              echo "target build outputs changed in this run; will refresh target-builds archive"
+              echo "new/updated apk(s) detected; will refresh target-builds archive"
             fi
           fi
     
@@ -520,10 +520,10 @@ jobs:
             printf '%s\n' "$DL_FINGERPRINT" > /tmp/cacheout/dl.fingerprint
             if [ "$DL_FINGERPRINT" != "${RESTORED_DL_FINGERPRINT:-}" ]; then
               # 输出差异清单：定位 dl 每轮漂移的真凶（哪些文件新增/消失/变化）
-              find dl -path 'dl/go-mod-cache' -prune -o -type f -size +1023c -printf '%P %s\n' 2>/dev/null \
-                | LC_ALL=C sort > /tmp/dl-snapshot-save.txt
-              echo "===== dl diff (path size) ====="
-              diff /tmp/dl-snapshot-restore.txt /tmp/dl-snapshot-save.txt | head -n 60 || true
+              find dl -path 'dl/go-mod-cache' -prune -o -type f -size +1023c -print0 \
+                | LC_ALL=C sort -z | xargs -0 -r sha256sum > /tmp/dl-hash-save.txt
+              echo "===== dl diff (content-level) ====="
+              diff /tmp/dl-hash-restore.txt /tmp/dl-hash-save.txt | head -n 60 || true
               echo "===== end dl diff ====="
               tar --exclude='dl/go-mod-cache' -C . -cf - dl | zstd -T0 -1 | \
                 split -b 1900M -d -a 3 - /tmp/cacheout/dl.tar.zst-
