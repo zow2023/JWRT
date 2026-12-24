@@ -229,23 +229,7 @@ jobs:
           fi
           echo "OpenWrt E8450 target selection verified."
 
-      # 缓存 Key 在 feeds、Rust/Golang feed 和最终 .config 均就绪后计算。
-      #
-      # ===== Key 设计（tag 构建场景）=====
-      # 1) CACHE_PREFIX 只区分设备/架构，不含分支/tag，patch release 间允许复用。
-      # 2) TOOLCHAIN_HASH 覆盖 tools/toolchain/rules.mk/include/target/linux 的最后改动；
-      #    TC_CONFIG_HASH 覆盖目标、内核与 PKG 配置等会影响 staging 的符号。
-      # 3) 四个精选包由固定 feed commit 与逐文件源码内容指纹约束；源码 mtime 在 Key 后归一。
-      #
-      # 运维纪律：
-      #   - 跨 major 版本升级（如 24.10 -> 25.12）必须 clean_cache=true；
-      #   - 出现"依赖解析/依赖缺失"类诡异失败时，先用 clean_cache=true 排除
-      #     残留 staging 因素再排查（增删插件后 staging_dir/target-* 会带旧包的
-      #     头文件残留，一般无害，必要时清一次）；
-      #   - 上游新增影响工具链的 config 符号且不在下面正则前缀清单内时，
-      #     手动把前缀补进正则。
-      #
-      # DIY 脚本范围外的改动仍应通过源码/配置指纹体现；无法体现时使用 clean_cache=true。
+      
       - name: Restore build cache (release)
         id: restore
         env:
@@ -254,81 +238,45 @@ jobs:
         run: |
           set -Eeuo pipefail
           cd /workdir/openwrt
-
+      
           RUST_FEED_COMMIT="${RUST_FEED_COMMIT:-ecc87835376d16ffdee37d1fc674189667f04c56}"
-          SOURCE_COMMIT="$(git rev-parse HEAD)"
-          TOOLCHAIN_HASH="$(git log --pretty=tformat:"%h" -n1 -- tools toolchain rules.mk include target/linux)"
-          [ -n "$TOOLCHAIN_HASH" ] || TOOLCHAIN_HASH="$(git rev-parse --short HEAD)"
-
-          # 配置指纹覆盖目标/ABI、内核与 PKG 构建配置；普通 CONFIG_PACKAGE_* 开关不进入 Key。
-          TC_CONFIG_RAW="$(
-            grep -E '^(CONFIG_(TARGET|CPU_TYPE|SOFT_FLOAT|GCC|LIBC|BINUTILS|GDB|USE_MUSL|USE_UCLIBC|USE_GLIBC|MUSL_|UCLIBC_|GLIBC_|TOOLCHAIN|BUILD_SUFFIX|EXTERNAL_TOOLCHAIN|DEVEL|BUILDBOT|KERNEL_|PKG_)|# CONFIG_(TARGET|CPU_TYPE|SOFT_FLOAT|GCC|LIBC|BINUTILS|GDB|USE_MUSL|USE_UCLIBC|USE_GLIBC|MUSL_|UCLIBC_|GLIBC_|TOOLCHAIN|BUILD_SUFFIX|EXTERNAL_TOOLCHAIN|DEVEL|BUILDBOT|KERNEL_|PKG_))' .config \
-            | LC_ALL=C sort
-          )"
-          if [ -z "$TC_CONFIG_RAW" ]; then
-            echo "::error::toolchain config fingerprint is empty; check the grep prefix list against current .config"
-            exit 1
-          fi
-          TC_CONFIG_HASH="$(printf '%s\n' "$TC_CONFIG_RAW" | sha256sum | awk '{print $1}')"
-          # 完整 .config 哈希仅用于日志排查，不参与 Key
-          CONFIG_HASH="$(sha256sum .config | awk '{print $1}')"
-
-          # 固定 Golang feed 到已确认的 40 位 commit；不依赖 GitHub Repository Variable。
-          # DIY part-1 仍需先将 sbwml/packages_lang_golang 克隆到该目录。
-          GOLANG_FEED_DIR=feeds/packages/lang/golang
           GOLANG_FEED_COMMIT="${GOLANG_FEED_COMMIT:?GOLANG_FEED_COMMIT is not set}"
           if ! [[ "$GOLANG_FEED_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::GOLANG_FEED_COMMIT must be a full 40-character lowercase SHA"
-            exit 1
+            echo "::error::GOLANG_FEED_COMMIT must be a full 40-character lowercase SHA"; exit 1
           fi
+      
+          # 固定 Golang feed（逻辑与原版一致）
+          GOLANG_FEED_DIR=feeds/packages/lang/golang
           if [ ! -d "$GOLANG_FEED_DIR/.git" ]; then
-            echo "::error::${GOLANG_FEED_DIR}/.git missing; ensure DIY part-1 clones sbwml/packages_lang_golang"
-            exit 1
+            echo "::error::${GOLANG_FEED_DIR}/.git missing; ensure DIY part-1 clones sbwml/packages_lang_golang"; exit 1
           fi
           git -C "$GOLANG_FEED_DIR" fetch -q origin "$GOLANG_FEED_COMMIT"
           git -C "$GOLANG_FEED_DIR" checkout -q --detach "$GOLANG_FEED_COMMIT"
           ACTUAL_GOLANG_COMMIT="$(git -C "$GOLANG_FEED_DIR" rev-parse HEAD)"
-          if [ "$ACTUAL_GOLANG_COMMIT" != "$GOLANG_FEED_COMMIT" ]; then
-            echo "::error::Golang commit mismatch: expected $GOLANG_FEED_COMMIT, got $ACTUAL_GOLANG_COMMIT"
-            exit 1
-          fi
-          echo "Golang feed pinned commit: ${ACTUAL_GOLANG_COMMIT}"
+          [ "$ACTUAL_GOLANG_COMMIT" = "$GOLANG_FEED_COMMIT" ] || { echo "::error::golang commit mismatch"; exit 1; }
           rm -rf "$GOLANG_FEED_DIR/.git"
           ./scripts/feeds update -i packages
           ./scripts/feeds install -f golang
-
-          # 对四个被缓存任务的 Makefile/patch/source 文件计算指纹，包版本或补丁变化即失效。
-          PACKAGE_SOURCE_LIST="$(mktemp)"
-          for d in \
-            feeds/packages/lang/golang \
-            feeds/packages/libs/glib2 \
-            feeds/packages/net/curl \
-            feeds/packages/net/bind; do
-            if [ -d "$d" ]; then
-              find "$d" -type f ! -path '*/.git/*' -print
-            else
-              echo "::error::expected package source directory missing: $d"
-              exit 1
-            fi
-          done | LC_ALL=C sort > "$PACKAGE_SOURCE_LIST"
-          PACKAGE_SOURCE_HASH="$(while IFS= read -r f; do sha256sum "$f"; done < "$PACKAGE_SOURCE_LIST" | sha256sum | awk '{print $1}')"
-          rm -f "$PACKAGE_SOURCE_LIST"
-
-          CACHE_TAG="${CACHE_PREFIX}-${TOOLCHAIN_HASH}-${TC_CONFIG_HASH:0:12}-g${GOLANG_FEED_COMMIT:0:12}-r${RUST_FEED_COMMIT:0:12}-p${PACKAGE_SOURCE_HASH:0:12}"
-          echo "OpenWrt source commit (log only, not in key): $SOURCE_COMMIT"
+      
+          # ===== Cache key =====
+          TOOLCHAIN_HASH="$(git log --pretty=tformat:"%h" -n1 -- tools toolchain rules.mk include target/linux)"
+          [ -n "$TOOLCHAIN_HASH" ] || TOOLCHAIN_HASH="$(git rev-parse --short HEAD)"
+          TC_CONFIG_RAW="$( grep -E '^(CONFIG_(TARGET|CPU_TYPE|SOFT_FLOAT|GCC|LIBC|BINUTILS|GDB|USE_MUSL|USE_UCLIBC|USE_GLIBC|MUSL_|UCLIBC_|GLIBC_|TOOLCHAIN|BUILD_SUFFIX|EXTERNAL_TOOLCHAIN|DEVEL|BUILDBOT|KERNEL_|PKG_)|# CONFIG_(TARGET|CPU_TYPE|SOFT_FLOAT|GCC|LIBC|BINUTILS|GDB|USE_MUSL|USE_UCLIBC|USE_GLIBC|MUSL_|UCLIBC_|GLIBC_|TOOLCHAIN|BUILD_SUFFIX|EXTERNAL_TOOLCHAIN|DEVEL|BUILDBOT|KERNEL_|PKG_))' .config | LC_ALL=C sort )"
+          [ -n "$TC_CONFIG_RAW" ] || { echo "::error::toolchain config fingerprint is empty; check grep prefix list"; exit 1; }
+          TC_CONFIG_HASH="$(printf '%s\n' "$TC_CONFIG_RAW" | sha256sum | awk '{print $1}')"
+          CONFIG_HASH="$(sha256sum .config | awk '{print $1}')"
+      
+          CACHE_TAG="${CACHE_PREFIX}-${TOOLCHAIN_HASH}-${TC_CONFIG_HASH:0:12}-g${GOLANG_FEED_COMMIT:0:12}-r${RUST_FEED_COMMIT:0:12}"
+      
           echo "Toolchain hash: $TOOLCHAIN_HASH"
           echo "Toolchain config fingerprint: $TC_CONFIG_HASH"
           echo "Full .config SHA256 (log only): $CONFIG_HASH"
-          echo "Golang feed commit: $GOLANG_FEED_COMMIT"
-          echo "Rust feed commit: $RUST_FEED_COMMIT"
-          echo "Selected package source hash: $PACKAGE_SOURCE_HASH"
-          echo "CACHE_TAG=${CACHE_TAG}" >> "$GITHUB_ENV"
-          # 导出给 Save 步骤使用 (Release notes 中的 toolchain= 字段)
-          echo "TOOLCHAIN_HASH=${TOOLCHAIN_HASH}" >> "$GITHUB_ENV"
-          echo "Cache key (release tag): ${CACHE_TAG}"
-
+          echo "Cache key (release tag): $CACHE_TAG"
+          { echo "CACHE_TAG=$CACHE_TAG"; echo "TOOLCHAIN_HASH=$TOOLCHAIN_HASH"; } >> "$GITHUB_ENV"
+          echo "hit=0" >> "$GITHUB_OUTPUT"
+      
           if [ "$CLEAN_CACHE" = "true" ]; then
-            echo "clean_cache=true: delete current and legacy E8450 cache releases, skip restore/save"
+            echo "clean_cache=true: delete current and legacy cache releases, skip restore/save"
             gh release list -R "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName' 2>/dev/null \
               | { grep -E '^e8450-openwrt-.*-cache-' || true; } \
               | while IFS= read -r tag; do
@@ -337,104 +285,84 @@ jobs:
                 done
             exit 0
           fi
-
+      
           mkdir -p /tmp/cache
           if ! gh release view "$CACHE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Cache miss: release ${CACHE_TAG} not found"
-            exit 0
+            echo "Cache miss: release $CACHE_TAG not found"; rm -rf /tmp/cache; exit 0
           fi
           if ! gh release download "$CACHE_TAG" -R "$GITHUB_REPOSITORY" -D /tmp/cache \
-                -p 'toolchain.tar.zst-*' -p 'toolchain.tar.zst.sha256' \
-                -p 'selected-builds.tar.zst-*' -p 'dl.tar.zst-*' -p 'dl.fingerprint'; then
-            echo "Cache download failed; build without restored cache"
-            rm -rf /tmp/cache
-            exit 0
+              -p 'toolchain.tar.zst-*' -p 'toolchain.tar.zst.sha256' \
+              -p 'target-builds.tar.zst-*' -p 'target-builds.tar.zst.sha256' \
+              -p 'dl.tar.zst-*' -p 'dl.fingerprint'; then
+            echo "::warning::cache download failed; building without cache"
+            rm -rf /tmp/cache; exit 0
           fi
-
+      
+          # ---------- toolchain 归档 = staging_dir/* + build_dir/{host,hostpkg,toolchain-*} ----------
           if ! compgen -G '/tmp/cache/toolchain.tar.zst-*' >/dev/null; then
-            echo "Toolchain asset missing; treating as cache miss"
-            rm -rf /tmp/cache
-            exit 0
+            echo "::warning::toolchain asset missing; treating as cache miss"; rm -rf /tmp/cache; exit 0
           fi
-
-          mkdir -p staging_dir
-          if ! compgen -G '/tmp/cache/toolchain.tar.zst.sha256' >/dev/null; then
-            echo "::warning::Toolchain SHA256 sidecar missing; treating cache as miss"
-            rm -rf staging_dir /tmp/cache
-            exit 0
+          if ! compgen -G '/tmp/cache/toolchain.tar.zst.sha256' >/dev/null \
+             || ! cat /tmp/cache/toolchain.tar.zst-* | sha256sum -c /tmp/cache/toolchain.tar.zst.sha256; then
+            echo "::warning::toolchain cache SHA256 mismatch; discard and build cleanly"
+            rm -rf staging_dir build_dir/host build_dir/hostpkg build_dir/toolchain-* /tmp/cache; exit 0
           fi
-          if ! cat /tmp/cache/toolchain.tar.zst-* | sha256sum -c /tmp/cache/toolchain.tar.zst.sha256; then
-            echo "::warning::Toolchain cache SHA256 mismatch; discard cache and build cleanly"
-            rm -rf staging_dir /tmp/cache
-            exit 0
+          mkdir -p staging_dir build_dir
+          if ! cat /tmp/cache/toolchain.tar.zst-* | tar -I zstd -xf - -C .; then
+            echo "::warning::toolchain archive corrupt; discard and build cleanly"
+            rm -rf staging_dir build_dir/host build_dir/hostpkg build_dir/toolchain-* /tmp/cache; exit 0
           fi
-          if ! cat /tmp/cache/toolchain.tar.zst-* | tar -I zstd -xf - -C staging_dir; then
-            echo "::warning::Toolchain cache archive is corrupt; discard cache and build cleanly"
-            rm -rf staging_dir /tmp/cache
-            exit 0
-          fi
-
-          # target staging（staging_dir/target-*）必须随缓存恢复：
-          # 它包含 libc/kernel 头文件、所有依赖包 stage 进去的 usr/{include,lib}、
-          # pkginfo 与 root staging，缺失会导致命中后在深处报编译错误。
-          if ! compgen -G 'staging_dir/target-*' >/dev/null; then
-            echo "::warning::staging_dir/target-* missing in cache (stale archive); discard and build cleanly"
-            rm -rf staging_dir /tmp/cache
-            exit 0
-          fi
-          echo "Toolchain + host tools + target staging cache restored"
-
-          # 仅恢复四个明确指定任务的 build_dir 与对应 ipk 产物。
-          if compgen -G '/tmp/cache/selected-builds.tar.zst-*' >/dev/null; then
-            if cat /tmp/cache/selected-builds.tar.zst-* | tar -I zstd -xf - -C .; then
-              echo "Selected package build directories + ipk outputs restored"
-              # 新 clone/feeds 检出的源文件 mtime 晚于恢复的 stamp，
-              # 不统一 touch 的话 make 会认为全部过期，把恢复的构建目录重编一遍。
-              # stamp 文件名内含构建变量 hash；源码 mtime 统一后可复用匹配的 prepared stamp。
-              shopt -s nullglob
-              restored_dirs=()
-              for pkg in $SELECTED_PACKAGE_NAMES; do
-                if [ "$pkg" = "golang" ]; then
-                  for pattern in build_dir/host*/golang-* build_dir/hostpkg/golang-*; do
-                    for d in $pattern; do restored_dirs+=("$d"); done
-                  done
-                else
-                  for pattern in "build_dir/target-*/${pkg}-*"; do
-                    for d in $pattern; do restored_dirs+=("$d"); done
-                  done
-                fi
-              done
-              shopt -u nullglob
-              if [ ${#restored_dirs[@]} -gt 0 ]; then
-                find "${restored_dirs[@]}" -exec touch {} + 2>/dev/null || true
-                echo "Timestamps refreshed on: ${restored_dirs[*]}"
-              fi
+      
+          # ---------- Rust host 专项校验（你特别要求保障的部分）----------
+          rust_ok=1
+          for f in staging_dir/hostpkg/bin/rustc staging_dir/hostpkg/bin/cargo; do
+            [ -e "$f" ] || { echo "::warning::rust host binary missing in cache: $f"; rust_ok=0; }
+          done
+          compgen -G 'build_dir/hostpkg/rust-*' >/dev/null \
+            || { echo "::warning::build_dir/hostpkg/rust-* missing in cache (rust host will rebuild)"; rust_ok=0; }
+          compgen -G 'staging_dir/hostpkg/stamp/.rust*' >/dev/null || true
+          [ "$rust_ok" = "1" ] && echo "Rust host toolchain artifacts restored OK (rustc/cargo + build_dir)"
+      
+          # ---------- target builds 归档 = build_dir/target-* + bin/targets/*/packages ----------
+          if compgen -G '/tmp/cache/target-builds.tar.zst-*' >/dev/null; then
+            if [ -f /tmp/cache/target-builds.tar.zst.sha256 ] \
+               && ! cat /tmp/cache/target-builds.tar.zst-* | sha256sum -c /tmp/cache/target-builds.tar.zst.sha256; then
+              echo "::warning::target-builds SHA256 mismatch; discarding target build trees"
+              rm -rf build_dir/target-*
+            elif cat /tmp/cache/target-builds.tar.zst-* | tar -I zstd -xf - -C .; then
+              echo "Target build directories + ipk outputs restored"
             else
-              echo "::warning::Selected package cache archive is corrupt; discard only the four selected build trees"
-              for pkg in $SELECTED_PACKAGE_NAMES; do
-                rm -rf "build_dir"/host*/"${pkg}-"* "build_dir"/hostpkg/"${pkg}-"* \
-                       "build_dir"/target-*/"${pkg}-"* 2>/dev/null || true
-              done
-              find bin/targets -path '*/packages/*' -type f \
-                \( -name 'libglib2*' -o -name 'glib2*' -o -name 'curl_*' -o -name 'libcurl*' -o -name 'golang_*' -o -name 'bind-*' \) \
-                -delete 2>/dev/null || true
+              echo "::warning::target-builds archive corrupt; discarding target build trees"
+              rm -rf build_dir/target-*
             fi
+          else
+            echo "::notice::target-builds archive missing; all target packages will compile"
           fi
-
+      
+          # ---------- dl ----------
           if compgen -G '/tmp/cache/dl.tar.zst-*' >/dev/null; then
             if cat /tmp/cache/dl.tar.zst-* | tar -I zstd -xf - -C .; then
               echo "dl cache restored"
             else
-              echo "::warning::dl cache archive is corrupt; start with an empty dl directory"
+              echo "::warning::dl cache corrupt; starting with empty dl"
               rm -rf dl && mkdir -p dl
             fi
           fi
-
           if [ -f /tmp/cache/dl.fingerprint ]; then
             echo "RESTORED_DL_FINGERPRINT=$(cat /tmp/cache/dl.fingerprint)" >> "$GITHUB_ENV"
           fi
+      
+          # ---------- 时间戳归一（关键可靠性设计）----------
+          # 恢复产物统一为 2020-01-02，严格晚于源码归一的 2020-01-01；
+          # 同批文件 mtime 相等时 make 判定 up-to-date，避免 fractional-second 误判重编
+          find build_dir staging_dir -exec touch -h -d '@1577923200' {} + 2>/dev/null || true
+          # 本轮变更检测 marker（Save 步骤用 find -newer 判断是否需要刷新归档）
+          touch /tmp/.cache_restore_marker
+      
           rm -rf /tmp/cache
           echo "hit=1" >> "$GITHUB_OUTPUT"
+          echo "Toolchain + host tools (rust/golang) + target build dirs cache restored"
+
 
       - name: Normalize source mtimes
         run: |
@@ -494,8 +422,11 @@ jobs:
           fi
           echo "FILE_DATE=_$(date +'%Y%m%d%H%M')" >> "$GITHUB_ENV"
 
-      # 保存构建缓存 (完整 staging_dir + 指定任务 build_dir/ipk + dl → GitHub Release)
-      # 单资产上限 2GiB, split 分卷后上传; 保存失败不影响构建产物 (continue-on-error)。
+
+      #   toolchain 归档   = staging_dir/* + build_dir/{host,hostpkg,toolchain-*}（含 rust/golang host）
+      #   target-builds    = build_dir/target-* + bin/targets/*/packages（ipk）
+      #   dl               = 下载缓存（指纹判断是否变化）
+      # 命中轮次: 仅当本轮确有产物更新时增量刷新对应归档; 纯 no-op 构建不上传任何大资产。
       - name: Save build cache (release)
         if: steps.compile.outputs.status == 'success'
         continue-on-error: true
@@ -503,70 +434,82 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CLEAN_CACHE: ${{ github.event.inputs.clean_cache || github.event.client_payload.clean_cache || 'false' }}
           SKIP_SAVING: ${{ github.event.inputs.skip_saving || github.event.client_payload.skip_saving || 'false' }}
-          SELECTED_PACKAGE_NAMES: ${{ env.SELECTED_PACKAGE_NAMES }}
           RESTORED_DL_FINGERPRINT: ${{ env.RESTORED_DL_FINGERPRINT }}
         run: |
           set -e
           cd /workdir/openwrt
-          if [ "$CLEAN_CACHE" = "true" ]; then
-            echo "clean_cache=true: skip saving"; exit 0
-          fi
-          if [ "$SKIP_SAVING" = "true" ]; then
-            echo "skip_saving=true: skip saving"; exit 0
-          fi
-
+          if [ "$CLEAN_CACHE" = "true" ]; then echo "clean_cache=true: skip saving"; exit 0; fi
+          if [ "$SKIP_SAVING" = "true" ]; then echo "skip_saving=true: skip saving"; exit 0; fi
+    
           rm -rf /tmp/cacheout && mkdir -p /tmp/cacheout
-          shopt -s nullglob
-
-          # --- 指定任务的构建目录；包名统一由 SELECTED_PACKAGE_NAMES 管理 ---
-          SELECTED_BUILDS_LIST=/tmp/selected-builds.list
-          : > "$SELECTED_BUILDS_LIST"
-          for pkg in $SELECTED_PACKAGE_NAMES; do
-            if [ "$pkg" = "golang" ]; then
-              for pattern in build_dir/host*/golang-* build_dir/hostpkg/golang-*; do
-                compgen -G "$pattern" >> "$SELECTED_BUILDS_LIST" || true
-              done
-            else
-              for pattern in "build_dir/target-*/${pkg}-*"; do
-                compgen -G "$pattern" >> "$SELECTED_BUILDS_LIST" || true
-              done
+          HIT="${{ steps.restore.outputs.hit }}"
+    
+          # ================= 1. 变化检测 =================
+          # 未命中 -> 两类归档都全量创建;
+          # 命中轮 -> 用 find -newer marker 检测本轮是否真的产生了新产物,
+          #           只有确实变化才重新打包上传, 避免每次 no-op 构建传输数 GB。
+          NEED_TC_SAVE=0
+          NEED_TARGET_SAVE=0
+          if [ "$HIT" != "1" ]; then
+            NEED_TC_SAVE=1
+            NEED_TARGET_SAVE=1
+          elif [ -f /tmp/.cache_restore_marker ]; then
+            if find staging_dir build_dir/host build_dir/hostpkg build_dir/toolchain-* \
+                -newer /tmp/.cache_restore_marker -print -quit 2>/dev/null | grep -q .; then
+              NEED_TC_SAVE=1
+              echo "host/staging outputs changed in this run; will refresh toolchain archive"
             fi
-          done
-          # [诊断] 预期目录缺失时提示（该包未被 .config 选中则属正常,
-          # 用于区分"没产出"与"glob 没匹配上"两种情况）
-          for pkg in $SELECTED_PACKAGE_NAMES; do
-            if [ "$pkg" = "golang" ]; then
-              pattern='build_dir/hostpkg/golang-*'
-            else
-              pattern="build_dir/target-*/${pkg}-*"
+            if compgen -G 'build_dir/target-*' >/dev/null; then
+              if find build_dir/target-* bin/targets \
+                  -newer /tmp/.cache_restore_marker -print -quit 2>/dev/null | grep -q .; then
+                NEED_TARGET_SAVE=1
+                echo "target build outputs changed in this run; will refresh target-builds archive"
+              fi
             fi
-            compgen -G "$pattern" >/dev/null || \
-              echo "::notice::selected build dir not found at save time: $pattern (若未被 .config 选中则属正常)"
-          done
-          # --- 四个包的 ipk 产物 ---
-          # 命中缓存时 make 可能依 stamp 跳过这四个包的 compile，
-          # 但 rootfs 装配 (target/stamp-install) 需要 PACKAGE_DIR 里的 ipk，
-          # 而 PACKAGE_DIR (bin/targets/<board>/<subtarget>/packages) 不在 build_dir 内。
-          # Key 已含四包源码指纹 + 工具链配置指纹，不存在旧 ipk 误复用风险。
-          find bin/targets -path '*/packages/*' -type f \
-            \( -name 'libglib2*' -o -name 'glib2*' -o -name 'curl_*' -o -name 'libcurl*' -o -name 'golang_*' -o -name 'bind-*' \) \
-            >> "$SELECTED_BUILDS_LIST" 2>/dev/null || true
-          sort -u -o "$SELECTED_BUILDS_LIST" "$SELECTED_BUILDS_LIST"
-
-          if [ -s "$SELECTED_BUILDS_LIST" ]; then
-            tar -cf - -T "$SELECTED_BUILDS_LIST" | zstd -T0 -1 | split -b 1900M -d -a 3 - /tmp/cacheout/selected-builds.tar.zst-
-            echo "selected build dirs + ipk archive volumes:"
-            ls -lh /tmp/cacheout/selected-builds.tar.zst-*
-            cat "$SELECTED_BUILDS_LIST"
-          else
-            echo "WARNING: no selected package build directories found; no selected-builds archive created"
           fi
-          rm -f "$SELECTED_BUILDS_LIST"
-
-          # --- 打包 dl (源码包本身已是压缩格式, 低级别 zstd 快速打包;
-          #     排除 go-mod-cache，避免 Go 模块元数据/重打标签造成旧模块复用) ---
+    
+          # ================= 2. toolchain 归档 =================
+          # 未命中全量创建; 命中轮若新增了 host 工具(如新插件引入 node/golang host)、
+          # 新库 stage 进 staging_dir/target-* 等, 也刷新归档, 避免下一轮反复重编。
+          if [ "$NEED_TC_SAVE" = "1" ]; then
+            TC_ARGS=(staging_dir)
+            for d in build_dir/host build_dir/hostpkg build_dir/toolchain-*; do
+              [ -e "$d" ] && TC_ARGS+=("$d")
+            done
+            tar -cf - "${TC_ARGS[@]}" | zstd -T0 -1 | \
+              split -b 1900M -d -a 3 - /tmp/cacheout/toolchain.tar.zst-
+            printf '%s -\n' "$(cat /tmp/cacheout/toolchain.tar.zst-* | sha256sum | awk '{print $1}')" \
+              > /tmp/cacheout/toolchain.tar.zst.sha256
+            echo "toolchain archive (staging + host/hostpkg/toolchain build dirs) created/refreshed:"
+            ls -lh /tmp/cacheout/toolchain.tar.zst-*
+          fi
+    
+          # ================= 3. target-builds 归档 =================
+          # = build_dir/target-* (全部 target 包构建目录) + bin/targets/*/packages (ipk)
+          if [ "$NEED_TARGET_SAVE" = "1" ]; then
+            : > /tmp/target-builds.list
+            for d in build_dir/target-*; do [ -d "$d" ] && echo "$d" >> /tmp/target-builds.list; done
+            if [ -d bin/targets ]; then
+              find bin/targets -path '*/packages/*' -type f >> /tmp/target-builds.list 2>/dev/null || true
+            fi
+            if [ -s /tmp/target-builds.list ]; then
+              tar -cf - -T /tmp/target-builds.list | zstd -T0 -1 | \
+                split -b 1900M -d -a 3 - /tmp/cacheout/target-builds.tar.zst-
+              printf '%s -\n' "$(cat /tmp/cacheout/target-builds.tar.zst-* | sha256sum | awk '{print $1}')" \
+                > /tmp/cacheout/target-builds.tar.zst.sha256
+              echo "target-builds archive volumes:"
+              ls -lh /tmp/cacheout/target-builds.tar.zst-*
+            else
+              echo "WARNING: no target build directories found; no target-builds archive created"
+            fi
+            rm -f /tmp/target-builds.list
+          fi
+    
+          # ================= 4. dl 归档 =================
+          # 指纹排除 <1KB 文件与 go-mod-cache, 与 Download 步骤的清理逻辑严格互补,
+          # 保证恢复后 make download 前后的指纹计算结果一致, 不再重复上传。
           if [ -d dl ]; then
-            DL_FINGERPRINT="$(find dl -path 'dl/go-mod-cache' -prune -o -type f -print0 \
+            DL_FINGERPRINT="$(find dl -path 'dl/go-mod-cache' -prune -o -type f -size +1023c -print0 \
               | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum | awk '{print $1}')"
             printf '%s\n' "$DL_FINGERPRINT" > /tmp/cacheout/dl.fingerprint
             if [ "$DL_FINGERPRINT" != "${RESTORED_DL_FINGERPRINT:-}" ]; then
@@ -578,25 +521,11 @@ jobs:
               rm -f /tmp/cacheout/dl.fingerprint
             fi
           fi
-
-          # --- 仅未命中时打包整个 staging_dir (命中时 Release 里已有, 不动)。
-          # 必须包含全部子目录: toolchain-*(交叉工具链)、host/hostpkg(host 工具)、
-          # target-*(STAGING_DIR 本体: libc 头文件、依赖包 stage 的 usr/{include,lib}、
-          # pkginfo、root-<board>)、packages/<board>(PACKAGE_DIR_ALL)。
-          # 注意: 插件增减后复用旧 staging 会带被删包的头文件残留（一般无害）；
-          # 出现依赖解析类错误时按运维纪律 clean_cache=true 清一次。
-          if [ "${{ steps.restore.outputs.hit }}" != "1" ]; then
-            tar -C staging_dir -cf - . | zstd -T0 -1 | \
-              split -b 1900M -d -a 3 - /tmp/cacheout/toolchain.tar.zst-
-            printf '%s  -\n' "$(cat /tmp/cacheout/toolchain.tar.zst-* | sha256sum | awk '{print $1}')" \
-              > /tmp/cacheout/toolchain.tar.zst.sha256
-            echo "toolchain archive streamed and SHA256 sidecar created"
-          fi
-
-          # 所有归档均已通过管道直接分卷，避免中间完整压缩包占用双份磁盘。
+    
           cd /tmp/cacheout
           ls -lh
-
+    
+          # ================= 5. 上传工具 =================
           upload_with_retry() {
             local tag="$1"; shift
             local attempt=1
@@ -610,63 +539,66 @@ jobs:
               sleep 10
             done
           }
-
-          if [ "${{ steps.restore.outputs.hit }}" = "1" ]; then
-            OLD_ASSETS="$(gh release view "$CACHE_TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null || true)"
-            SELECTED_VOLS=(selected-builds.tar.zst-*)
-            DL_VOLS=(dl.tar.zst-*)
-            PIDS=()
-            if [ -e "${SELECTED_VOLS[0]}" ]; then
-              upload_with_retry "$CACHE_TAG" "${SELECTED_VOLS[@]}" &
-              PIDS+=("$!")
+    
+          # 替换某类资产的分卷: clobber 同名 + 删除分卷数量减少后残留的旧分卷
+          # pattern 需精确锚定, 避免分卷 pattern 误匹配到 .sha256 sidecar
+          replace_asset_volumes() {
+            local tag="$1" pattern="$2"; shift 2
+            local old a f found
+            old="$(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null \
+              | grep -E "^${pattern}" || true)"
+            if [ "$#" -gt 0 ]; then
+              upload_with_retry "$tag" "$@"
             fi
-            if [ -e "${DL_VOLS[0]}" ]; then
-              upload_with_retry "$CACHE_TAG" "${DL_VOLS[@]}" dl.fingerprint &
-              PIDS+=("$!")
-            fi
-            for pid in "${PIDS[@]}"; do wait "$pid"; done
-
-            # 仅在某类资产本轮确实上传时清理该类旧分卷；
-            # dl 指纹未变时不上传也不删除，避免误删仍有效的 dl 缓存。
-            for a in $OLD_ASSETS; do
-              case "$a" in
-                selected-builds.tar.zst-*)
-                  if [ -e "${SELECTED_VOLS[0]}" ]; then
-                    case " $(printf '%s ' "${SELECTED_VOLS[@]}") " in
-                      *" $a "*) ;;
-                      *) gh release delete-asset "$CACHE_TAG" "$a" -R "$GITHUB_REPOSITORY" -y || true ;;
-                    esac
-                  fi
-                  ;;
-                dl.tar.zst-*|dl.fingerprint)
-                  if [ -e "${DL_VOLS[0]}" ]; then
-                    case " $(printf '%s ' "${DL_VOLS[@]}") dl.fingerprint " in
-                      *" $a "*) ;;
-                      *) gh release delete-asset "$CACHE_TAG" "$a" -R "$GITHUB_REPOSITORY" -y || true ;;
-                    esac
-                  fi
-                  ;;
-              esac
+            for a in $old; do
+              found=0
+              for f in "$@"; do
+                [ "$f" = "$a" ] && found=1
+              done
+              if [ "$found" = "0" ]; then
+                gh release delete-asset "$tag" "$a" -R "$GITHUB_REPOSITORY" -y || true
+              fi
             done
-            echo "selected builds and changed dl assets updated in parallel"
-
+          }
+    
+          # ================= 6. 写入 Release =================
+          if [ "$HIT" = "1" ]; then
+            # ---- 增量更新: 只动本轮真正变化的资产 ----
+            if [ "$NEED_TC_SAVE" = "1" ]; then
+              replace_asset_volumes "$CACHE_TAG" 'toolchain\.tar\.zst-[0-9]' toolchain.tar.zst-*
+              replace_asset_volumes "$CACHE_TAG" 'toolchain\.tar\.zst\.sha256' toolchain.tar.zst.sha256
+            fi
+            if [ "$NEED_TARGET_SAVE" = "1" ]; then
+              replace_asset_volumes "$CACHE_TAG" 'target-builds\.tar\.zst-[0-9]' target-builds.tar.zst-*
+              replace_asset_volumes "$CACHE_TAG" 'target-builds\.tar\.zst\.sha256' target-builds.tar.zst.sha256
+            fi
+            if [ -e dl.tar.zst-000 ]; then
+              replace_asset_volumes "$CACHE_TAG" 'dl\.tar\.zst-[0-9]' dl.tar.zst-*
+              replace_asset_volumes "$CACHE_TAG" 'dl\.fingerprint' dl.fingerprint
+            fi
             OLD_NOTES="$(gh release view "$CACHE_TAG" -R "$GITHUB_REPOSITORY" --json body --jq '.body' 2>/dev/null || true)"
             BASE_NOTES="$(printf '%s\n' "$OLD_NOTES" | sed '/^last-used=/d')"
             gh release edit "$CACHE_TAG" -R "$GITHUB_REPOSITORY" \
               --notes "$(printf '%s\nlast-used=%s' "$BASE_NOTES" "$(date -u +%FT%TZ)")" || true
+            echo "cache release updated incrementally"
           else
+            # ---- 未命中: 删旧 tag 重建, 上传全部资产 ----
             gh release delete "$CACHE_TAG" -R "$GITHUB_REPOSITORY" -y --cleanup-tag || true
-            ASSETS=(toolchain.tar.zst-* toolchain.tar.zst.sha256 selected-builds.tar.zst-* dl.tar.zst-* dl.fingerprint)
+            EXISTING=()
+            for a in toolchain.tar.zst-* toolchain.tar.zst.sha256 \
+                     target-builds.tar.zst-* target-builds.tar.zst.sha256 \
+                     dl.tar.zst-* dl.fingerprint; do
+              for f in $a; do [ -e "$f" ] && EXISTING+=("$f"); done
+            done
             NOTES="upstream OpenWrt toolchain=${TOOLCHAIN_HASH} cache=${CACHE_TAG} last-used=$(date -u +%FT%TZ)"
             gh release create "$CACHE_TAG" -R "$GITHUB_REPOSITORY" \
               --title "OpenWrt build cache (E8450 upstream)" --notes "$NOTES" \
-              "${ASSETS[@]}" || echo "WARNING: cache release create failed (non-fatal)"
-            echo "full cache saved (staging_dir + selected package builds/ipk + dl); ccache is stored separately"
+              ${EXISTING[@]+"${EXISTING[@]}"} || echo "WARNING: cache release create failed (non-fatal)"
+            echo "full cache saved (staging + host/toolchain/target build dirs + dl)"
           fi
-
-          # --- 清理 30 天未更新/未使用的旧缓存 Release ---
-          # 命中时更新 release notes 的 last-used，清理时优先按 last-used 判断。
-          # --limit 100: 默认分页只有 30 条, 会漏删更老的缓存。
+    
+          # ================= 7. 清理 30 天未使用的旧缓存 Release =================
+          # 命中时 release notes 的 last-used 已更新, 清理时优先按 last-used 判断
           echo "===== 清理旧缓存 Release ====="
           gh release list -R "$GITHUB_REPOSITORY" --limit 100 --json tagName,createdAt \
             | jq -r --arg p "${CACHE_PREFIX}-" --arg cur "$CACHE_TAG" \
@@ -682,6 +614,7 @@ jobs:
                 fi
               done
           echo "===== 清理完毕 ====="
+    
 
       - name: Upload bin directory
         uses: actions/upload-artifact@v4
@@ -715,17 +648,6 @@ jobs:
           name: OpenWrt_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
           path: ${{ env.FIRMWARE }}
 
-      # 编译失败时自动保存日志
-      - name: Upload compile logs on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: openwrt-build-logs
-          path: |
-            ${{ github.workspace }}/openwrt/logs/
-            ${{ github.workspace }}/openwrt/.config
-          include-hidden-files: true
-          if-no-files-found: warn
 
       - name: Delete workflow runs
         uses: GitRML/delete-workflow-runs@main
