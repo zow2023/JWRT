@@ -378,13 +378,6 @@ jobs:
           fi
           echo "Source and dl mtimes normalized to 2020-01-01 UTC"
 
-      - name: Restore ccache
-        uses: actions/cache@v4
-        with:
-          path: ${{ env.CCACHE_DIR }}
-          key: e8450-ccache-${{ runner.os }}-${{ runner.arch }}-mt7622-${{ github.run_id }}
-          restore-keys: |
-            e8450-ccache-${{ runner.os }}-${{ runner.arch }}-mt7622-
 
       - name: Download packages
         id: package
