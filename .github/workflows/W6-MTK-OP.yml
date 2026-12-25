@@ -301,17 +301,15 @@ jobs:
           fi
       
           # ---------- Rust host 专项校验 ----------
-          RUSTC_PATH="$(find staging_dir/hostpkg staging_dir/host -path '*/bin/rustc' \( -type f -o -type l \) 2>/dev/null | head -n1 || true)"
-          CARGO_PATH="$(find staging_dir/hostpkg staging_dir/host -path '*/bin/cargo' \( -type f -o -type l \) 2>/dev/null | head -n1 || true)"
-          
-          # 若 host/hostpkg 未命中，再兜底全量 staging_dir（避免漏掉非默认路径）
-          [ -z "$RUSTC_PATH" ] && RUSTC_PATH="$(find staging_dir -path '*/bin/rustc' \( -type f -o -type l \) 2>/dev/null | head -n1 || true)"
-          [ -z "$CARGO_PATH" ] && CARGO_PATH="$(find staging_dir -path '*/bin/cargo' \( -type f -o -type l \) 2>/dev/null | head -n1 || true)"
-          
+          # AUTOREMOVE=y 会清理 build_dir/hostpkg/<pkg>-*，build_dir 存在与否不可作为依据；
+          # rustc/cargo 安装路径因包版本而异，用 find 在 staging_dir 内动态定位。
+          RUSTC_PATH="$(find staging_dir \( -type f -o -type l \) -name rustc 2>/dev/null | head -n1 || true)"
+          CARGO_PATH="$(find staging_dir \( -type f -o -type l \) -name cargo 2>/dev/null | head -n1 || true)"
           if [ -n "$RUSTC_PATH" ] && [ -n "$CARGO_PATH" ]; then
-            echo "Rust host artifacts restored OK: rustc=${RUSTC_PATH}, cargo=${CARGO_PATH}"
+            echo "Rust host artifacts restored OK: rustc=${RUSTC_PATH}"
+            echo "                                  cargo=${CARGO_PATH}"
           else
-            echo "::notice::rust host binaries not found in restored staging_dir (may be unused by current .config or will rebuild)"
+            echo "::warning::rust host binaries not found in restored staging_dir (rust host will rebuild)"
           fi
       
           # ---------- target builds 归档 = build_dir/target-* + bin/targets/*/packages ----------
