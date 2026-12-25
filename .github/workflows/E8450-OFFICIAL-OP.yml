@@ -313,16 +313,18 @@ jobs:
             rm -rf staging_dir build_dir/host build_dir/hostpkg build_dir/toolchain-* /tmp/cache; exit 0
           fi
       
-          # ---------- Rust host 专项校验----------
+          # ---------- Rust host 专项校验 ----------
           # AUTOREMOVE=y 会清理 build_dir/hostpkg/<pkg>-*，build_dir 存在与否不可作为依据；
           # rustc/cargo 安装路径因包版本而异，用 find 在 staging_dir 内动态定位。
-          RUSTC_PATH="$(find staging_dir -type f -name rustc 2>/dev/null | head -n1 || true)"
-          CARGO_PATH="$(find staging_dir -type f -name cargo 2>/dev/null | head -n1 || true)"
+          # 注意：staging_dir 里存在同名非二进制文件（如 etc/bash_completion.d/cargo 补全脚本），
+          # -type f 排除不了它们——必须限定 */bin/ 下的可执行文件，否则校验会假阳性。
+          RUSTC_PATH="$(find staging_dir -type f -path '*/bin/rustc' -executable -print -quit 2>/dev/null || true)"
+          CARGO_PATH="$(find staging_dir -type f -path '*/bin/cargo' -executable -print -quit 2>/dev/null || true)"
           if [ -n "$RUSTC_PATH" ] && [ -n "$CARGO_PATH" ]; then
             echo "Rust host artifacts restored OK: rustc=${RUSTC_PATH}"
             echo "                                  cargo=${CARGO_PATH}"
           else
-            echo "::warning::rust host binaries not found in restored staging_dir (rust host will rebuild)"
+            echo "::warning::rust host binaries not found or not executable in restored staging_dir (rust host will rebuild)"
           fi
       
           # ---------- target builds 归档 = build_dir/target-* + bin/targets/*/packages ----------
