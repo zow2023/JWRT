@@ -399,35 +399,54 @@ jobs:
           fi
           exit "$rc"
 
-      # Save one archive and upload it as a new asset first. Only after a successful
-      # upload are previous cache assets removed, so a failed upload keeps the old cache.
+            
       - name: Save unified cache
+        id: cache_save
         if: ${{ !cancelled() && steps.compile.outputs.status == 'success' && env.SKIP_SAVING != 'true' }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
           cd /workdir/openwrt
-          [ "${CACHE_RESTORE_ERROR:-0}" != "1" ] || { echo "Restore had a transport/API error; preserve remote cache."; exit 0; }
+
+          # Do not overwrite a known-good remote cache if restore encountered
+          # a network/API error.
+          if [ "${CACHE_RESTORE_ERROR:-0}" = "1" ]; then
+            echo "::warning::Cache restore had a transport/API error; preserving remote cache."
+            exit 0
+          fi
 
           WORK=/tmp/cache-build
           ARCHIVE=/tmp/openwrt-cache.tar.zst
-          rm -rf "$WORK" "$ARCHIVE"
-          mkdir -p "$WORK/payload/toolchain"
+          CAND="${ARCHIVE}.tmp"
+          rm -rf "$WORK" "$ARCHIVE" "$CAND"
+          mkdir -p "$WORK"
 
-          # Use symlinks in the temporary archive tree and let tar dereference them.
-          # This avoids copying several GiB of cache data before compression.
-          ln -s "$PWD/dl" "$WORK/payload/dl"
-          ln -s "$PWD/.ccache" "$WORK/payload/ccache"
-          if [ -d staging_dir/host ] && compgen -G 'staging_dir/toolchain-*' >/dev/null; then
-            ln -s "$PWD/staging_dir/host" "$WORK/payload/toolchain/host"
-            for d in staging_dir/toolchain-*; do
-              [ -d "$d" ] && ln -s "$PWD/$d" "$WORK/payload/toolchain/$(basename "$d")"
-            done
+          # Ensure independent caches exist.
+          mkdir -p dl .ccache
+
+          # Collect real toolchain directories.
+          shopt -s nullglob
+          TOOLCHAIN_DIRS=(staging_dir/toolchain-*)
+          shopt -u nullglob
+
+          # These paths are transformed into the layout expected by Restore:
+          #   payload/dl/
+          #   payload/ccache/
+          #   payload/toolchain/host/
+          #   payload/toolchain/toolchain-*/
+          PATHS=(dl .ccache)
+          SAVE_TOOLCHAIN=0
+          if [ -d staging_dir/host ] && [ "${#TOOLCHAIN_DIRS[@]}" -gt 0 ]; then
+            PATHS+=(staging_dir/host)
+            PATHS+=("${TOOLCHAIN_DIRS[@]}")
+            SAVE_TOOLCHAIN=1
+            echo "Toolchain cache will be included."
           else
-            echo "::warning::Toolchain output incomplete; save dl/ccache only."
+            echo "::warning::Toolchain output incomplete; saving dl/ccache only."
           fi
+
           {
             echo "format=1"
             echo "branch=$REPO_BRANCH"
@@ -435,42 +454,165 @@ jobs:
             echo "created=$(date -u +%FT%TZ)"
           } > "$WORK/cache-manifest.txt"
 
-          tar --dereference -C "$WORK" -I 'zstd -T0 -3' -cf "$ARCHIVE" cache-manifest.txt payload
-          zstd -t "$ARCHIVE" >/dev/null
+          echo "===== Archive tools ====="
+          tar --version | head -n 1
+          zstd --version
+          echo "===== Cache source sizes ====="
+          du -sh "${PATHS[@]}" 2>/dev/null || true
+          df -h /tmp /workdir
+          echo "Payload paths: ${PATHS[*]}"
+
+          # Compression fallback:
+          ARCHIVE=""
+          for attempt in 1 2 3; do
+            case "$attempt" in
+              1) ZOPTS=(-T0 -3) ;;
+              2) ZOPTS=(-T1 -1) ;;
+              3) ZOPTS=(-T1 -3) ;;
+            esac
+            rm -f "$CAND"
+            echo "::group::Compression attempt $attempt (zstd ${ZOPTS[*]})"
+            # Put the pipeline inside if: errexit must not terminate the
+            # script before the fallback logic can inspect its exit status.
+            if tar \
+                 --transform='s,^dl,payload/dl,' \
+                 --transform='s,^\.ccache,payload/ccache,' \
+                 --transform='s,^staging_dir/host,payload/toolchain/host,' \
+                 --transform='s,^staging_dir/toolchain-,payload/toolchain/toolchain-,' \
+                 -C "$WORK" -cf - cache-manifest.txt \
+                 -C /workdir/openwrt "${PATHS[@]}" \
+               | zstd -q "${ZOPTS[@]}" -o "$CAND"; then
+              RC=0
+            else
+              RC=$?
+            fi
+            echo "::endgroup::"
+
+            if [ "$RC" -eq 0 ] \
+              && [ -s "$CAND" ] \
+              && zstd -t "$CAND" >/dev/null 2>&1 \
+              && tar -I zstd -tf "$CAND" > "$WORK/archive-list.txt" 2>/dev/null; then
+              if grep -q '^cache-manifest.txt$' "$WORK/archive-list.txt" \
+                 && grep -q '^payload/dl/' "$WORK/archive-list.txt" \
+                 && grep -q '^payload/ccache/' "$WORK/archive-list.txt"; then
+                if [ "$SAVE_TOOLCHAIN" = "0" ] || { grep -q '^payload/toolchain/host/' "$WORK/archive-list.txt" \
+                                                    && grep -q '^payload/toolchain/toolchain-' "$WORK/archive-list.txt"; }; then
+                  ARCHIVE="$CAND"
+                  echo "Compression and archive layout verified on attempt $attempt."
+                  break
+                fi
+              fi
+            fi
+            echo "::warning::Compression/archive verification attempt $attempt failed (rc=$RC)."
+            rm -f "$CAND"
+          done
+
+          if [ -z "$ARCHIVE" ]; then
+            echo "::error::All compression attempts failed; previous remote cache left untouched."
+            exit 1
+          fi
+
+          # Check the final archive size before uploading.
           SIZE=$(stat -c%s "$ARCHIVE")
           SIZE_MIB=$(( SIZE / 1024 / 1024 ))
           echo "Cache archive: ${SIZE_MIB} MiB"
-          # GitHub Release assets must be smaller than 2 GiB. Leave headroom.
           if [ "$SIZE" -ge 1990000000 ]; then
-            echo "::warning::Archive is too large for one GitHub Release asset; keep previous cache."
-            exit 0
+            echo "::error::Archive exceeds the single-asset size limit; previous cache preserved."
+            exit 1
           fi
 
           SAFE_BRANCH="${REPO_BRANCH//\//-}"
           CACHE_TAG="e8450-imm-${SAFE_BRANCH}-cache"
           ASSET="openwrt-cache-${GITHUB_RUN_ID}.tar.zst"
+          UPLOAD_FILE="/tmp/$ASSET"
+          # Same filesystem as CAND: instant rename, no 2GB copy.
+          mv "$ARCHIVE" "$UPLOAD_FILE"
 
-          cp "$ARCHIVE" "$ASSET"
+          RELEASE_EXISTS=0
           if gh release view "$CACHE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$CACHE_TAG" "$ASSET" -R "$GITHUB_REPOSITORY"
+            RELEASE_EXISTS=1
           else
-            gh release create "$CACHE_TAG" -R "$GITHUB_REPOSITORY" \
-              --title "E8450 ImmortalWrt build cache (${REPO_BRANCH})" \
-              --notes "Rolling unified build cache. Updated: $(date -u +%FT%TZ)" \
-              "$ASSET"
+            ERR="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$CACHE_TAG" 2>&1 >/dev/null || true)"
+            case "$ERR" in
+              *"HTTP 404"*|*"Not Found"*)
+                RELEASE_EXISTS=0
+                echo "Cache release does not exist; it will be created."
+                ;;
+              *)
+                echo "::error::Unable to determine whether cache release exists."
+                echo "$ERR"
+                exit 1
+                ;;
+            esac
           fi
 
-          echo "Uploaded $ASSET successfully. Removing older cache assets."
-          gh release view "$CACHE_TAG" -R "$GITHUB_REPOSITORY" --json assets \
-            -q '.assets[].name' | while IFS= read -r old; do
+          # Upload the new asset. Existing release uploads are retried.
+          if [ "$RELEASE_EXISTS" = "1" ]; then
+            UPLOADED=0
+            for i in 1 2 3; do
+              if gh release upload "$CACHE_TAG" "$UPLOAD_FILE" \
+                   -R "$GITHUB_REPOSITORY" --clobber; then
+                UPLOADED=1
+                break
+              fi
+              echo "::warning::Upload attempt $i failed."
+              if [ "$i" -lt 3 ]; then sleep 10; fi
+            done
+            if [ "$UPLOADED" != "1" ]; then
+              echo "::error::Upload failed after 3 attempts; previous cache assets preserved."
+              exit 1
+            fi
+          else
+            gh release create "$CACHE_TAG" \
+              -R "$GITHUB_REPOSITORY" \
+              --title "E8450 ImmortalWrt build cache (${REPO_BRANCH})" \
+              --notes "Rolling unified build cache. Updated: $(date -u +%FT%TZ)" \
+              "$UPLOAD_FILE"
+          fi
+
+          # Confirm that the new asset is visible remotely before deleting
+          # any older cache asset.
+          if REMOTE_ASSETS="$(gh release view "$CACHE_TAG" \
+               -R "$GITHUB_REPOSITORY" \
+               --json assets \
+               -q '.assets[].name')"; then
+            if ! grep -Fxq -- "$ASSET" <<< "$REMOTE_ASSETS"; then
+              echo "::error::Uploaded asset could not be verified remotely; old cache preserved."
+              exit 1
+            fi
+          else
+            echo "::error::Could not query remote assets; old cache preserved."
+            exit 1
+          fi
+          echo "Remote asset verified: $ASSET"
+
+          if OLD_ASSETS="$(gh release view "$CACHE_TAG" \
+            -R "$GITHUB_REPOSITORY" \
+            --json assets \
+            -q '.assets[].name')"; then
+
+            while IFS= read -r old; do
               case "$old" in
                 openwrt-cache-*.tar.zst)
                   [ "$old" = "$ASSET" ] && continue
-                  gh release delete-asset "$CACHE_TAG" "$old" -R "$GITHUB_REPOSITORY" -y || true
+                  gh release delete-asset "$CACHE_TAG" "$old" \
+                    -R "$GITHUB_REPOSITORY" -y || true
                   ;;
               esac
-            done
-          echo "Unified cache saved."
+            done <<< "$OLD_ASSETS"
+
+          else
+            echo "::warning::Could not list old assets; stale assets will be removed by the next successful run."
+          fi
+
+          # Free disk space.
+          rm -f "$UPLOAD_FILE" "$ARCHIVE"
+
+          echo "Unified cache saved successfully."
+          echo "Cache release: $CACHE_TAG"
+          echo "Cache asset: $ASSET"
+          echo "Cache size: ${SIZE_MIB} MiB"
+
 
       - name: Upload bin directory
         uses: actions/upload-artifact@v4
