@@ -5,9 +5,9 @@ on:
   workflow_dispatch:
     inputs:
       branch:
-        description: "immortalwrt Branch"
+        description: "ImmortalWrt branch"
         required: true
-        default: "v25.12.2"
+        default: "v25.12.3"
         type: string
       ssh:
         description: "Actions SSH debug"
@@ -15,16 +15,18 @@ on:
         default: false
         type: boolean
       clean_cache:
-        description: "Clean build cache (delete cache releases, skip restore/save)"
+        description: "Delete this branch cache and build from scratch"
         required: false
-        default: 'false'
+        default: false
+        type: boolean
       skip_saving:
-        description: "Skip saving build cache"
+        description: "Do not upload the cache after this build"
         required: false
-        default: 'false'
+        default: false
+        type: boolean
 
 concurrency:
-  group: e8450-${{ github.event.inputs.branch || 'v25.12.2' }}
+  group: e8450-${{ github.event.inputs.branch || github.event.client_payload.branch || 'v25.12.3' }}
   cancel-in-progress: false
 
 permissions:
@@ -33,34 +35,18 @@ permissions:
 
 env:
   REPO_URL: https://github.com/immortalwrt/immortalwrt
-  REPO_BRANCH: ${{ github.event.inputs.branch || 'v25.12.2' }}
-
+  REPO_BRANCH: ${{ github.event.inputs.branch || github.event.client_payload.branch || 'v25.12.3' }}
   FEEDS_CONF: E8450/feeds.conf.default
   CONFIG_FILE: E8450/im2512.config
   DIY_P1_SH: E8450/diy-part-1.sh
   DIY_P2_SH: E8450/diy-part-4.sh
-
   UPLOAD_BIN_DIR: "false"
   UPLOAD_FIRMWARE: "true"
-  UPLOAD_RELEASE: "false"
-
-  CLEAN_CACHE: ${{ github.event.inputs.clean_cache || 'false' }}
-  SKIP_SAVING: ${{ github.event.inputs.skip_saving || 'false' }}
-
-  # ccache 目录：显式 export 给 OpenWrt，同时 ccache 自身也用这个目录。
+  CLEAN_CACHE: ${{ github.event.inputs.clean_cache || github.event.client_payload.clean_cache || 'false' }}
+  SKIP_SAVING: ${{ github.event.inputs.skip_saving || github.event.client_payload.skip_saving || 'false' }}
   CCACHE_DIR: /workdir/openwrt/.ccache
-
   TZ: Asia/Shanghai
-
-  # ===== 缓存 Release 相关 =====
-  # 按分支隔离缓存，切换分支时新旧缓存可共存 7 天后自动清理。
-  CACHE_PREFIX: e8450-imm-${{ github.event.inputs.branch || 'v25.12.2' }}-cache
-
-  # 源码与 dl 统一压到这个时间：恢复出来的 stamp 必须比源码“新”，否则每轮都判为变更。
   SOURCE_MTIME: '2020-01-01 00:00:00 UTC'
-
-  # 手工让 rust 缓存整体失效时，把这个数字 +1 即可（改 Fix Rust build 的 sed 后务必 +1）。
-  RUST_CACHE_VER: '1'
 
 jobs:
   build:
@@ -68,19 +54,18 @@ jobs:
     timeout-minutes: 360
 
     steps:
+      - name: Record build start time
+        run: echo "BUILD_JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: 优化环境与清理磁盘空间
+      - name: Prepare runner
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
-          set -e
-
-          echo "Cleaning Docker..."
+          set -euo pipefail
           docker system prune -a -f --volumes || true
-
-          echo "Removing unused SDKs..."
           sudo rm -rf \
             /usr/share/dotnet \
             /usr/local/lib/android \
@@ -92,465 +77,236 @@ jobs:
             /usr/share/gradle \
             /opt/microsoft
 
-          echo "Installing dependencies..."
-          sudo -E apt-get -qq update
-          sudo -E apt-get -qq install -y --no-install-recommends \
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y --no-install-recommends \
             build-essential clang llvm flex bison g++ gawk gcc-multilib g++-multilib \
             gettext git libncurses-dev libssl-dev dos2unix dwarves quilt npm jq ccache ninja-build \
             python3-setuptools rsync swig unzip zlib1g-dev file wget xsltproc zip zstd \
             p7zip-full pigz upx
-
-          echo "Cleaning apt..."
-          sudo -E apt-get -qq autoremove --purge
-          sudo -E apt-get -qq clean
+          sudo apt-get -qq autoremove --purge
+          sudo apt-get -qq clean
           sudo rm -rf /var/lib/apt/lists/*
 
-          echo "Setting timezone..."
           sudo ln -sf "/usr/share/zoneinfo/${TZ}" /etc/localtime
-          echo "${TZ}" | sudo tee /etc/timezone >/dev/null
-
-          echo "Creating workdir..."
+          echo "$TZ" | sudo tee /etc/timezone >/dev/null
           sudo mkdir -p /workdir
           sudo chown "$USER":"$(id -gn)" /workdir
 
-      # 全量克隆是必需的：缓存键依赖 git log 对 tools/toolchain 的路径过滤，
-      # 浅克隆下路径过滤会退化为 HEAD 短 hash，导致缓存每轮失效。
-      - name: Clone source code
+      - name: Clone ImmortalWrt
         working-directory: /workdir
         run: |
-          set -e
-          df -hT "$PWD"
+          set -euo pipefail
           git clone --single-branch -b "$REPO_BRANCH" "$REPO_URL" openwrt
           ln -sfn /workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
           mkdir -p /workdir/openwrt/.ccache /workdir/openwrt/dl
 
-      - name: Load custom feeds
+      - name: Load custom feeds and run DIY part 1
         run: |
-          set -e
-
+          set -euo pipefail
           if [[ -e "$FEEDS_CONF" ]]; then
-            mv "$FEEDS_CONF" openwrt/feeds.conf.default
+            cp "$FEEDS_CONF" openwrt/feeds.conf.default
           fi
-
           chmod +x "$DIY_P1_SH"
           cd openwrt
           "$GITHUB_WORKSPACE/$DIY_P1_SH"
 
-      - name: Update & Install feeds
+      - name: Update and install feeds
         run: |
-          set -e
+          set -euo pipefail
           cd openwrt
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Fix Rust build
+      - name: Load custom configuration and run DIY part 2
         run: |
-          set -e
-          cd openwrt
-          RUST_MAKEFILE="feeds/packages/lang/rust/Makefile"
-
-          if [[ -f "$RUST_MAKEFILE" ]]; then
-            echo "Disabling Rust remote CI LLVM download."
-            sed -i \
-              's/--set=llvm.download-ci-llvm=true/--set=llvm.download-ci-llvm=false/' \
-              "$RUST_MAKEFILE" || true
-          fi
-
-      - name: Load custom configuration
-        run: |
-          set -e
-
+          set -euo pipefail
           if [[ -e files ]]; then
-            mv files openwrt/files
+            cp -a files openwrt/files
           fi
-
           if [[ -e "$CONFIG_FILE" ]]; then
-            mv "$CONFIG_FILE" openwrt/.config
+            cp "$CONFIG_FILE" openwrt/.config
           fi
-
           chmod +x "$DIY_P2_SH"
           cd openwrt
           "$GITHUB_WORKSPACE/$DIY_P2_SH"
 
-      # 缓存恢复必须放在这里：所有 DIY 脚本、feeds、.config 都已就位之后。
-      # 原因有两个：
-      #   1) 缓存键要包含最终 .config 的指纹，否则改了 GCC/libc 之类选项仍命中旧工具链；
-      #   2) diy 脚本里常见的 rm -rf staging_dir/build_dir 会清掉刚恢复出来的缓存，
-      #      而 restore 步骤已经报告过 hit，保存阶段就不会重打包，缓存从此永久失效。
-      - name: Prepare configuration (defconfig + ccache)
+      - name: Prepare configuration
         run: |
-          set -e
+          set -euo pipefail
           cd openwrt
-
           make defconfig
 
-          # 确保 OpenWrt 使用 ccache。CONFIG_CCACHE 是真实 kconfig 选项，可以在 defconfig 后追加；
-          # CONFIG_CCACHE_DIR 不是 kconfig 选项（写进 .config 会被 defconfig 丢掉），
-          # 目录统一由环境变量 CCACHE_DIR 指定。
-          sed -i -e '/^CONFIG_CCACHE=/d' .config
+          # Enable ccache without adding package-specific settings to the cache key.
+          sed -i '/^CONFIG_CCACHE=/d' .config
           printf 'CONFIG_CCACHE=y\n' >> .config
           make defconfig
+          grep -E '^CONFIG_DEVEL|^CONFIG_CCACHE' .config || true
 
-          grep -E '^CONFIG_DEVEL|^CONFIG_CCACHE' .config || echo "::warning::.config 里没有 CONFIG_CCACHE"
-
-      # 工具链缓存
-      # key = tools/toolchain 最后改动 commit + 最终 .config 的编译器/内核指纹。
-      # 只有这两者都变时才换 tag，避免「改了 CONFIG_USE_MUSL 仍复用旧 musl 工具链」这类错用。
-      - name: Restore toolchain cache (release)
-        id: restore_tc
+      # A single Release per branch, and one rolling archive asset inside it.
+      # Package selections, feeds revisions and DIY script hashes are intentionally
+      # excluded from the toolchain fingerprint so plugin changes do not invalidate it.
+      - name: Restore unified cache
+        id: cache_restore
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set +e
+          set -uo pipefail
           cd /workdir/openwrt
 
-          TC_COMMIT="$(git log --pretty=tformat:'%h' -n1 tools toolchain)"
-          [ -n "$TC_COMMIT" ] || TC_COMMIT="$(git rev-parse --short HEAD)"
-          CFG_FP="$(
-            grep -E '^CONFIG_(GCC|LIBC|MUSL|USE_MUSL|USE_GLIBC|TARGET_OPTIMIZATION|TARGET_ARCH|KERNEL_|BINUTILS|GDB|TOOLCHAIN|ARCH)' .config 2>/dev/null \
-              | LC_ALL=C sort | sha256sum | cut -c1-8
+          SAFE_BRANCH="${REPO_BRANCH//\//-}"
+          CACHE_TAG="e8450-imm-${SAFE_BRANCH}-cache"
+          echo "CACHE_TAG=$CACHE_TAG" >> "$GITHUB_ENV"
+
+          TC_COMMIT="$(
+            git log --format='%H' -n1 -- tools toolchain include/config 2>/dev/null
           )"
-          TC_TAG="${CACHE_PREFIX}-tc-${TC_COMMIT}-${CFG_FP}"
-          {
-            echo "TOOLCHAIN_HASH=${TC_COMMIT}"
-            echo "TC_TAG=${TC_TAG}"
-            echo "CCACHE_TAG=${CACHE_PREFIX}-ccache"
-            echo "DL_TAG=${CACHE_PREFIX}-dl"
-          } >> "$GITHUB_ENV"
-          echo "toolchain commit=${TC_COMMIT} cfg_fp=${CFG_FP}"
-          echo "TC_TAG=${TC_TAG}"
-
-          # 每分片一行 sha256（保存侧生成），恢复侧先校验再流式解压。
-          # 没有 .sha256 的老缓存只告警放行，避免升级这一版后强制冷编一轮。
-          verify_parts() {
-            local dir="$1" base="$2"
-            [ -f "$dir/$base.sha256" ] || { echo "::warning::$base.sha256 缺失，跳过分片校验"; return 0; }
-            if grep -qE -- "-[0-9]{3}$" "$dir/$base.sha256"; then
-              ( cd "$dir" && sha256sum -c "$base.sha256" >/dev/null 2>&1 )
-              return $?
-            fi
-            echo "::notice::$base.sha256 是旧格式（整包一行），跳过分片校验"
-            return 0
-          }
-
-          if [ "$CLEAN_CACHE" = "true" ]; then
-            echo "clean_cache=true: 删除本分支所有缓存 release，skip restore/save"
-            gh release list -R "$GITHUB_REPOSITORY" -L 100 --json tagName -q '.[].tagName' 2>/dev/null \
-              | grep "^${CACHE_PREFIX}-" \
-              | while IFS= read -r t; do
-                  echo "deleting: $t"
-                  gh release delete "$t" -R "$GITHUB_REPOSITORY" -y --cleanup-tag || true
-                done
-            exit 0
-          fi
-
-          mkdir -p /tmp/cache
-          if ! gh release view "$TC_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
-             || ! gh release download "$TC_TAG" -R "$GITHUB_REPOSITORY" -D /tmp/cache \
-                  -p 'toolchain.tar.zst-*' -p 'toolchain.tar.zst.sha256' \
-             || ! compgen -G '/tmp/cache/toolchain.tar.zst-*' >/dev/null; then
-            echo "Toolchain cache miss"
-            rm -rf /tmp/cache
-            exit 0
-          fi
-
-          if ! verify_parts /tmp/cache toolchain.tar.zst; then
-            echo "::warning::工具链分片校验失败，按 miss 处理"
-            rm -rf /tmp/cache
-            exit 0
-          fi
-
-          mkdir -p staging_dir
-          if ! cat /tmp/cache/toolchain.tar.zst-* | tar -I zstd -xf - -C staging_dir; then
-            echo "::warning::工具链解压失败，按 miss 处理"
-            rm -rf /tmp/cache
-            exit 0
-          fi
-          rm -rf /tmp/cache
-
-          if ! compgen -G 'staging_dir/tool*' >/dev/null || [ ! -d staging_dir/host ]; then
-            echo "::warning::工具链恢复不完整，按 miss 处理"
-            rm -rf staging_dir
-            exit 0
-          fi
-
-          # 跳过工具链编译。只用 [^)]* 限定在单个 $(...) 内部，避免贪婪匹配吃掉整行其它依赖。
-          if grep -qE '\$\(tool[^)]*/stamp-(compile|install)\)' Makefile; then
-            sed -i -E 's/ \$\(tool[^)]*\/stamp-(compile|install)\)//g' Makefile
-            if grep -qE '\$\(tool[^)]*/stamp-(compile|install)\)' Makefile; then
-              echo "::warning::Makefile 里仍有工具链 stamp 依赖，工具链可能重编"
-            else
-              echo "Toolchain building skipped (stamps stripped)"
-            fi
-          else
-            echo "::warning::顶层 Makefile 未找到工具链 stamp 依赖，sed 规则可能已过期"
-          fi
-
-          echo "TC_HIT=1" >> "$GITHUB_ENV"
-          echo "staging_dir size: $(du -sh staging_dir 2>/dev/null | cut -f1)"
-          # 刷新 updated_at，避免 7 天 GC 把正在复用的缓存删掉
-          gh release edit "$TC_TAG" -R "$GITHUB_REPOSITORY" \
-            --notes "last-used $(date -u +%FT%TZ)" >/dev/null 2>&1 || true
-
-      # rust host 缓存 —— 「rust 没变就不重编 rust」的核心
-      #
-      # 为什么必须单独一层：rust 是 host 包，产物是
-      #   staging_dir/hostpkg/**（安装结果与 stamp）、build_dir/hostpkg/**、
-      #   build_dir/target-*/host/rustc-*（真正的构建树）、staging_dir/target-*/host/bin/rust*。
-      # 这套流程不缓存 build_dir，于是 build_dir/target-*/host/rustc-* 每轮都不存在，
-      # rust 的 stamp 失效 → 每轮重编 30 分钟以上。这里把这四类路径单独打包，key 只随
-      # rust 自身变化而变化，因此 feeds 更新导致 target 全量重编时 rust 仍能命中。
-      #
-      # key = 工具链 tag + rust feed commit + feeds.conf + DIY 脚本 + rust 相关 .config + 手工版本号。
-      # 这里面任何一项变了才换 tag，所以「rust 没变」=> tag 不变 => 直接复用，不会重编。
-      - name: Restore rust host cache (release)
-        id: restore_rust
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set +e
-          cd /workdir/openwrt
-
-          RUST_COMMIT="$(git -C feeds/packages/lang/rust rev-parse HEAD 2>/dev/null || echo none)"
-          RUST_ENABLED=0
-          grep -qE '^CONFIG_PACKAGE_rust=[ym]' .config 2>/dev/null && RUST_ENABLED=1
-          RUST_HASH="$(
+          [ -n "$TC_COMMIT" ] || TC_COMMIT="$(git rev-parse HEAD)"
+          TC_FP="$(
             {
-              echo "ver=${RUST_CACHE_VER}"
-              echo "tc=${TC_TAG:-}"
-              echo "rust=${RUST_COMMIT}"
-              sha256sum feeds.conf.default 2>/dev/null || true
-              sha256sum "$GITHUB_WORKSPACE/$DIY_P1_SH" "$GITHUB_WORKSPACE/$DIY_P2_SH" 2>/dev/null || true
-              grep -E '^CONFIG_(PACKAGE_rust|RUST|ARCH|TARGET_ARCH|USE_|CCACHE|DEVEL|TOOLCHAIN|HOST|GCC|LIBC|MUSL|AUTOREMOVE)' .config 2>/dev/null \
-                | LC_ALL=C sort | sha256sum
-            } | sha256sum | cut -c1-16
+              printf '%s\n' "$TC_COMMIT"
+              grep -E '^CONFIG_(TARGET_ARCH|TARGET_SUBTARGET|ARCH=|GCC|LIBC|MUSL|USE_MUSL|BINUTILS|GDB|TOOLCHAIN|HOST_)' .config 2>/dev/null | LC_ALL=C sort
+            } | sha256sum | cut -c1-24
           )"
-          RUST_TAG="${CACHE_PREFIX}-rust-${RUST_HASH}"
-          {
-            echo "RUST_COMMIT=${RUST_COMMIT}"
-            echo "RUST_ENABLED=${RUST_ENABLED}"
-            echo "RUST_TAG=${RUST_TAG}"
-          } >> "$GITHUB_ENV"
-          echo "rust commit=${RUST_COMMIT} enabled=${RUST_ENABLED}"
-          echo "RUST_TAG=${RUST_TAG}"
-
-          rust_present() {
-            compgen -G 'build_dir/target-*/host/rustc-*' >/dev/null 2>&1 \
-              || compgen -G 'staging_dir/target-*/host/bin/rustc' >/dev/null 2>&1
-          }
-          rust_miss() {
-            echo "::warning::rust host cache miss: $1"
-            rm -rf staging_dir/hostpkg build_dir/hostpkg
-            rm -rf build_dir/target-*/host/rustc-*
-            rm -rf staging_dir/target-*/host/bin/rust* staging_dir/target-*/host/bin/cargo*
-            rm -rf staging_dir/target-*/host/lib/rustlib
-            rm -rf /tmp/cache
-            exit 0
-          }
+          echo "TC_FP=$TC_FP" >> "$GITHUB_ENV"
+          echo "Toolchain fingerprint: $TC_FP"
+          echo "Cache release: $CACHE_TAG"
 
           if [ "$CLEAN_CACHE" = "true" ]; then
-            echo "clean_cache=true: skip rust restore"
-            exit 0
-          fi
-          if [ "$RUST_ENABLED" != "1" ]; then
-            echo "CONFIG_PACKAGE_rust 未启用，无需 rust host 缓存"
+            echo "clean_cache=true: deleting existing cache release"
+            gh release delete "$CACHE_TAG" -R "$GITHUB_REPOSITORY" -y --cleanup-tag 2>/dev/null || true
+            echo "CACHE_ABSENT=1" >> "$GITHUB_ENV"
             exit 0
           fi
 
-          verify_parts() {
-            local dir="$1" base="$2"
-            [ -f "$dir/$base.sha256" ] || { echo "::warning::$base.sha256 缺失，跳过分片校验"; return 0; }
-            if grep -qE -- "-[0-9]{3}$" "$dir/$base.sha256"; then
-              ( cd "$dir" && sha256sum -c "$base.sha256" >/dev/null 2>&1 )
-              return $?
+          # A failed lookup/download must not be mistaken for an empty cache,
+          # otherwise a transient network error could overwrite a good remote cache.
+          if ! gh release view "$CACHE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            ERR="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$CACHE_TAG" 2>&1 >/dev/null || true)"
+            case "$ERR" in
+              *"HTTP 404"*|*"Not Found"*)
+                echo "Cache release does not exist yet."
+                echo "CACHE_ABSENT=1" >> "$GITHUB_ENV"
+                ;;
+              *)
+                echo "::warning::Unable to check cache release; preserve remote cache and skip upload this run."
+                echo "CACHE_RESTORE_ERROR=1" >> "$GITHUB_ENV"
+                ;;
+            esac
+            exit 0
+          fi
+
+          ASSET="$(gh release view "$CACHE_TAG" -R "$GITHUB_REPOSITORY" --json assets \
+            -q '.assets[] | select(.name | startswith("openwrt-cache-")) | [.createdAt,.name] | @tsv' \
+            | sort | tail -n1 | cut -f2-)"
+          if [ -z "$ASSET" ]; then
+            echo "Release exists but has no cache asset."
+            echo "CACHE_ABSENT=1" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          mkdir -p /tmp/cache-download /tmp/cache-restore
+          if ! gh release download "$CACHE_TAG" -R "$GITHUB_REPOSITORY" -D /tmp/cache-download -p "$ASSET"; then
+            echo "::warning::Cache download failed; keep the remote asset untouched."
+            echo "CACHE_RESTORE_ERROR=1" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          ARCHIVE="/tmp/cache-download/$ASSET"
+          if ! zstd -t "$ARCHIVE" >/dev/null 2>&1 || ! tar -I zstd -tf "$ARCHIVE" >/dev/null 2>&1; then
+            echo "::warning::Cache archive is damaged; treat it as a miss."
+            echo "CACHE_ABSENT=1" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          if ! tar -I zstd -xf "$ARCHIVE" -C /tmp/cache-restore; then
+            echo "::warning::Cache extraction failed; treat it as a miss."
+            rm -rf /tmp/cache-restore
+            mkdir -p /tmp/cache-restore
+            echo "CACHE_ABSENT=1" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          MANIFEST=/tmp/cache-restore/cache-manifest.txt
+          if [ ! -f "$MANIFEST" ]; then
+            echo "::warning::Cache manifest missing; treat it as a miss."
+            echo "CACHE_ABSENT=1" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          # dl and ccache are deliberately independent of package/feed selections.
+          if [ -d /tmp/cache-restore/payload/dl ]; then
+            mkdir -p dl
+            if cp -a /tmp/cache-restore/payload/dl/. dl/; then
+              echo "DL_HIT=1" >> "$GITHUB_ENV"
+            else
+              echo "::warning::Could not restore dl cache completely."
+              echo "CACHE_RESTORE_ERROR=1" >> "$GITHUB_ENV"
             fi
-            echo "::notice::$base.sha256 是旧格式（整包一行），跳过分片校验"
-            return 0
-          }
-
-          mkdir -p /tmp/cache
-          if ! gh release view "$RUST_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
-             || ! gh release download "$RUST_TAG" -R "$GITHUB_REPOSITORY" -D /tmp/cache \
-                  -p 'rust-host.tar.zst-*' -p 'rust-host.tar.zst.sha256' \
-             || ! compgen -G '/tmp/cache/rust-host.tar.zst-*' >/dev/null; then
-            rust_miss "release/assets missing"
           fi
-
-          if ! verify_parts /tmp/cache rust-host.tar.zst; then
-            rust_miss "checksum mismatch"
-          fi
-
-          if ! cat /tmp/cache/rust-host.tar.zst-* | tar -I zstd -xf - -C /workdir/openwrt; then
-            rust_miss "extract failed"
-          fi
-          rm -rf /tmp/cache
-
-          # 完整性验证：少任何一件都按 miss 处理，否则半套 rust 会让编译以更难查的方式失败
-          if [ ! -f staging_dir/hostpkg/stamp/.rust_installed ]; then
-            rust_miss "rust install stamp missing"
-          fi
-          if ! rust_present; then
-            rust_miss "rustc binary missing"
-          fi
-          if ! compgen -G 'build_dir/target-*/host/rustc-*' >/dev/null 2>&1; then
-            rust_miss "rust build dir missing"
-          fi
-
-          echo "RUST_HIT=1" >> "$GITHUB_ENV"
-          echo "rust restored:"
-          du -sh staging_dir/hostpkg build_dir/hostpkg build_dir/target-*/host/rustc-* 2>/dev/null || true
-          touch /workdir/.rust_restore_marker
-          gh release edit "$RUST_TAG" -R "$GITHUB_REPOSITORY" \
-            --notes "last-used $(date -u +%FT%TZ)" >/dev/null 2>&1 || true
-
-      # ccache 缓存（独立 tag，滚动更新）
-      # 独立于工具链 tag：改了 .config 换工具链 key 时，ccache 不会跟着一起丢。
-      # 恢复有门槛：三个构建缓存全命中时本轮几乎不编译，恢复几百 M~数 G 纯属追加 IO。
-      - name: Restore ccache cache (release)
-        id: restore_ccache
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set +e
-          cd /workdir/openwrt
-
-          if [ "$CLEAN_CACHE" = "true" ]; then
-            echo "clean_cache=true: skip ccache restore"
-            exit 0
-          fi
-          if ! grep -qE '^CONFIG_CCACHE=y' .config 2>/dev/null; then
-            echo "CONFIG_CCACHE 未开启，跳过 ccache 缓存"
-            exit 0
-          fi
-          if [ "${TC_HIT:-0}" = "1" ] && [ "${RUST_HIT:-0}" = "1" ]; then
-            echo "工具链与 rust 均命中，本轮无编译，跳过 ccache 恢复"
-            exit 0
-          fi
-
-          verify_parts() {
-            local dir="$1" base="$2"
-            [ -f "$dir/$base.sha256" ] || { echo "::warning::$base.sha256 缺失，跳过分片校验"; return 0; }
-            if grep -qE -- "-[0-9]{3}$" "$dir/$base.sha256"; then
-              ( cd "$dir" && sha256sum -c "$base.sha256" >/dev/null 2>&1 )
-              return $?
+          if [ -d /tmp/cache-restore/payload/ccache ]; then
+            mkdir -p .ccache
+            if cp -a /tmp/cache-restore/payload/ccache/. .ccache/; then
+              echo "CCACHE_HIT=1" >> "$GITHUB_ENV"
+            else
+              echo "::warning::Could not restore ccache completely."
+              echo "CACHE_RESTORE_ERROR=1" >> "$GITHUB_ENV"
             fi
-            echo "::notice::$base.sha256 是旧格式（整包一行），跳过分片校验"
-            return 0
-          }
-
-          mkdir -p /tmp/cache
-          if ! gh release download "${CCACHE_TAG:-}" -R "$GITHUB_REPOSITORY" -D /tmp/cache \
-               -p 'ccache.tar.zst-*' -p 'ccache.tar.zst.sha256' \
-             || ! compgen -G '/tmp/cache/ccache.tar.zst-*' >/dev/null; then
-            echo "ccache cache miss（首次运行属正常）"
-            echo "CCACHE_ABSENT=1" >> "$GITHUB_ENV"
-            rm -rf /tmp/cache
-            exit 0
           fi
 
-          if ! verify_parts /tmp/cache ccache.tar.zst; then
-            echo "::warning::ccache 分片校验失败，跳过恢复"
-            rm -rf /tmp/cache
-            exit 0
-          fi
+          SAVED_TC_FP="$(sed -n 's/^toolchain_fp=//p' "$MANIFEST" | head -n1)"
+          if [ "$SAVED_TC_FP" = "$TC_FP" ] && [ -d /tmp/cache-restore/payload/toolchain ]; then
+            mkdir -p staging_dir
+            if ! cp -a /tmp/cache-restore/payload/toolchain/. staging_dir/; then
+              echo "::warning::Toolchain cache copy failed; discard partial toolchain."
+              rm -rf staging_dir/host staging_dir/toolchain-*
+            fi
 
-          if cat /tmp/cache/ccache.tar.zst-* | tar -I zstd -xf - -C /workdir/openwrt; then
-            echo "ccache restored: $(du -sh /workdir/openwrt/.ccache 2>/dev/null | cut -f1)"
-            echo "CCACHE_RESTORED=1" >> "$GITHUB_ENV"
+            # Only skip tools/toolchain rebuild when the expected dependency markers
+            # are present and can be removed from this tree's top-level Makefile.
+            if [ -d staging_dir/host ] && compgen -G 'staging_dir/toolchain-*' >/dev/null \
+               && grep -qE '\$\(tool[^)]*/stamp-(compile|install)\)' Makefile; then
+              sed -i -E 's/ \$\(tool[^)]*\/stamp-(compile|install)\)//g' Makefile
+              if ! grep -qE '\$\(tool[^)]*/stamp-(compile|install)\)' Makefile \
+                 && [ -d staging_dir/host ] \
+                 && compgen -G 'staging_dir/toolchain-*' >/dev/null; then
+                find staging_dir -path 'staging_dir/target-*' -prune -o -type d -name stamp -print0 2>/dev/null \
+                  | while IFS= read -r -d '' d; do find "$d" -type f -exec touch {} + 2>/dev/null || true; done
+                mkdir -p tmp
+                echo 1 > tmp/.build
+                echo "TOOLCHAIN_HIT=1" >> "$GITHUB_ENV"
+                echo "Toolchain cache restored."
+              else
+                echo "::warning::Unable to safely reuse toolchain; discard restored toolchain."
+                rm -rf staging_dir/host staging_dir/toolchain-*
+              fi
+            else
+              echo "::warning::Expected toolchain dependency markers not found; cold-build toolchain."
+              rm -rf staging_dir/host staging_dir/toolchain-*
+            fi
           else
-            echo "::warning::ccache 解压失败，按 miss 处理"
-            rm -rf /workdir/openwrt/.ccache
-            mkdir -p /workdir/openwrt/.ccache
-            echo "CCACHE_ABSENT=1" >> "$GITHUB_ENV"
-          fi
-          rm -rf /tmp/cache
-
-      # dl 源码缓存：省掉每轮 make download 的网络等待与失败重试。
-      - name: Restore dl cache (release)
-        id: restore_dl
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set +e
-          cd /workdir/openwrt
-
-          if [ "$CLEAN_CACHE" = "true" ]; then
-            echo "clean_cache=true: skip dl restore"
-            exit 0
+            echo "Toolchain fingerprint differs; reusing dl/ccache only."
           fi
 
-          verify_parts() {
-            local dir="$1" base="$2"
-            [ -f "$dir/$base.sha256" ] || { echo "::warning::$base.sha256 缺失，跳过分片校验"; return 0; }
-            if grep -qE -- "-[0-9]{3}$" "$dir/$base.sha256"; then
-              ( cd "$dir" && sha256sum -c "$base.sha256" >/dev/null 2>&1 )
-              return $?
-            fi
-            echo "::notice::$base.sha256 是旧格式（整包一行），跳过分片校验"
-            return 0
-          }
+          echo "Unified cache restore complete."
+          du -sh dl .ccache staging_dir/host staging_dir/toolchain-* 2>/dev/null || true
 
-          mkdir -p /tmp/cache
-          if ! gh release download "${DL_TAG:-}" -R "$GITHUB_REPOSITORY" -D /tmp/cache \
-               -p 'dl.tar.zst-*' -p 'dl.tar.zst.sha256' \
-             || ! compgen -G '/tmp/cache/dl.tar.zst-*' >/dev/null; then
-            echo "dl cache miss（首次运行属正常）"
-            rm -rf /tmp/cache
-            exit 0
-          fi
-
-          if ! verify_parts /tmp/cache dl.tar.zst; then
-            echo "::warning::dl 分片校验失败，跳过恢复"
-            rm -rf /tmp/cache
-            exit 0
-          fi
-
-          if cat /tmp/cache/dl.tar.zst-* | tar -I zstd -xf - -C /workdir/openwrt; then
-            echo "dl restored: $(find dl -type f 2>/dev/null | wc -l) files, $(du -sh dl 2>/dev/null | cut -f1)"
-            # 记下恢复时的 dl 指纹，保存侧比对后内容没变就不再重传几百 M
-            DL_FP="$(find dl -path dl/go-mod-cache -prune -o -type f -printf '%p\t%s\n' 2>/dev/null \
-              | LC_ALL=C sort | sha256sum | cut -c1-32)"
-            echo "DL_FP_RESTORED=${DL_FP}" >> "$GITHUB_ENV"
-            echo "DL_TAG=${DL_TAG:-}" >> "$GITHUB_ENV"
-          else
-            echo "DL_ABSENT=1" >> "$GITHUB_ENV"
-            echo "::warning::dl 解压失败，按 miss 处理"
-            rm -rf dl && mkdir -p dl
-          fi
-          rm -rf /tmp/cache
-
-      # 源码 mtime 归一化 + 清包目录残留 .git
-      #
-      # 这两件事是「恢复出来的 stamp 还能被认作最新」的前提：
-      #   - feeds clone 出来的文件 mtime 是“现在”，比缓存里的 stamp 新 → make 判为源码变更；
-      #   - 包目录下的 .git（rust 自己、diy 脚本 clone 的 golang 等）会让 find_md5/timestamp.pl
-      #     每轮算出不同结果，同样判为变更。
-      # 统一压到 SOURCE_MTIME（2020）后，stamp 一定比源码新，命中缓存时 rust 才真的不重编。
-      # build_dir/staging_dir/bin/tmp/dl/.ccache 必须 prune：那里面的 mtime 是缓存自身的一致性依据。
-      - name: Normalize source mtimes
+      - name: Normalize source timestamps
         working-directory: /workdir/openwrt
         run: |
-          set -e
-
-          # rust 的 commit 已经在 rust restore 步骤取过，这里可以安全删掉包目录里的 .git
+          set -euo pipefail
           find feeds package -mindepth 3 -type d -name .git -prune -exec rm -rf {} + 2>/dev/null || true
-
           find . \
             \( -name .git \
                -o -path ./staging_dir -o -path ./build_dir -o -path ./bin \
                -o -path ./tmp -o -path ./dl -o -path ./.ccache \) -prune \
             -o -exec touch -h -d "$SOURCE_MTIME" {} +
 
-          echo "source mtimes normalized to $SOURCE_MTIME"
-
-      - name: Download packages
-        id: package
+      - name: Download package sources
         run: |
-          set -e
+          set -euo pipefail
           cd openwrt
 
           drop_bogus_dl() {
-            find dl -path dl/go-mod-cache -prune -o -type f -size -1024c \
+            find dl -type f -size -1024c \
               -exec sh -c 'head -c 512 "$1" 2>/dev/null | grep -qiE "<html|<!doctype html" && rm -f "$1"' _ {} \; 2>/dev/null || true
           }
 
@@ -558,301 +314,163 @@ jobs:
           ok=0
           for i in 1 2 3 4 5; do
             if make download -j"$(nproc)" > /tmp/dl.log 2>&1; then
-              echo "make download OK (round $i)"
+              echo "make download succeeded (attempt $i)"
               ok=1
               break
             fi
-            echo "make download failed (round $i), tail:"
+            echo "make download failed (attempt $i):"
             tail -n 30 /tmp/dl.log
             sleep 10
           done
-          [ "$ok" = "1" ] || echo "::warning::部分源码包下载失败，继续尝试编译"
-
-          # 顶层 make download 不会下 host-only 的 rust 源码包；
-          # 缺了它，恢复出来的 rust stamp 会因为 dl 缺失而失效 → rust 重编。
-          if [ "${RUST_ENABLED:-0}" = "1" ] && ! compgen -G 'dl/rustc-*-src.tar.*' >/dev/null 2>&1; then
-            echo "::notice::dl 缺 rust 源码包，单独下载"
-            make package/feeds/packages/rust/download > /tmp/dl-rust.log 2>&1 || tail -n 30 /tmp/dl-rust.log
-            drop_bogus_dl
+          if [ "$ok" != "1" ]; then
+            echo "::error::make download failed after 5 attempts."
+            echo "===== Download failure details ====="
+            grep -niE \
+              'download failed|failed to download|404 Not Found|Connection refused|Connection timed out|Could not resolve|No such file|Error [0-9]+' \
+              /tmp/dl.log | tail -n 80 || true
+          
+            echo "===== Last 100 lines ====="
+            tail -n 100 /tmp/dl.log
+          
+            exit 1
           fi
-          ls -l dl/rustc-*-src.tar.* 2>/dev/null || echo "::warning::dl 里没有 rustc 源码包"
+          
+          find dl -type f -exec touch -h -d "$SOURCE_MTIME" {} +
+          echo "dl: $(find dl -type f | wc -l) files, $(du -sh dl | cut -f1)"
 
-          # 恢复的 stamp 依赖 dl/<source> 的 mtime；统一压平，防止新下载的文件比 stamp 新
-          find dl -path dl/go-mod-cache -prune -o -type f -exec touch -h -d "$SOURCE_MTIME" {} +
-          echo "dl files: $(find dl -type f | wc -l)"
+      - name: SSH debug session
+        if: ${{ github.event.inputs.ssh == 'true' || github.event.client_payload.ssh == true }}
+        uses: owenthereal/action-upterm@v2
+        with:
+          limit-access-to-actor: true
 
-      - name: Compile the firmware
+      - name: Compile firmware
         id: compile
+        env:
+          BUILD_JOB_STOP_SECONDS: '19500'
+          BUILD_JOB_SETUP_MARGIN_SECONDS: '60'
         run: |
           set +e
           cd openwrt
 
-          echo "===== cache hit ====="
-          echo "TC_HIT=${TC_HIT:-0} RUST_HIT=${RUST_HIT:-0} CCACHE_RESTORED=${CCACHE_RESTORED:-0}"
-          grep -E '^CONFIG_DEVEL|^CONFIG_CCACHE' .config || echo "(CONFIG_CCACHE not found in .config)"
-
+          echo "===== Cache status ====="
+          echo "TOOLCHAIN_HIT=${TOOLCHAIN_HIT:-0} DL_HIT=${DL_HIT:-0} CCACHE_HIT=${CCACHE_HIT:-0}"
           export CCACHE_DIR=/workdir/openwrt/.ccache
           export CCACHE_COMPILERCHECK=content
           export CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime,locale
           ccache -M 6G
           ccache -z
-
           export FORCE_UNSAFE_CONFIGURE=1
 
+          BUILD_START="${BUILD_JOB_START_EPOCH:-$(date +%s)}"
+          ELAPSED=$(( $(date +%s) - BUILD_START + BUILD_JOB_SETUP_MARGIN_SECONDS ))
+          BUDGET=$(( BUILD_JOB_STOP_SECONDS - ELAPSED ))
+          echo "Compile budget: ${BUDGET}s (reserve time for cache upload and artifacts)"
+          if [ "$BUDGET" -le 0 ]; then
+            echo "::error::Setup consumed the build time budget."
+            echo "status=failure" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
           T0=$(date +%s)
-          make -j"$(( $(nproc) + 1 ))"
+          timeout --signal=TERM --kill-after=30s "${BUDGET}s" make -j"$(( $(nproc) + 1 ))"
           rc=$?
           T1=$(date +%s)
-          echo "parallel make: rc=$rc duration=$((T1-T0))s"
+          echo "Parallel build exit=$rc duration=$((T1-T0))s"
 
-          if [ $rc -ne 0 ] && [ $((T1-T0)) -lt 14400 ]; then
-            echo "parallel build failed (rc=$rc), retrying with -j1 V=s"
-            make -j1 V=s
+          REMAINING=$(( BUDGET - (T1-T0) ))
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] && [ "$REMAINING" -ge 600 ]; then
+            echo "Retrying serial diagnostic build (remaining ${REMAINING}s)."
+            timeout --signal=TERM --kill-after=30s "${REMAINING}s" make -j1 V=s
             rc=$?
           fi
 
-          echo "===== ccache 编译统计 ====="
           ccache -s || true
-
-          if [ $rc -eq 0 ]; then
+          if [ "$rc" -eq 0 ]; then
             echo "status=success" >> "$GITHUB_OUTPUT"
-
-            grep '^CONFIG_TARGET.*DEVICE.*=y' .config \
-              | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME || true
-
+            grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME || true
             if [[ -s DEVICE_NAME ]]; then
-              echo "DEVICE_NAME=_$(head -1 DEVICE_NAME)" >> "$GITHUB_ENV"
+              echo "DEVICE_NAME=_$(head -n1 DEVICE_NAME)" >> "$GITHUB_ENV"
             fi
-
             echo "FILE_DATE=_$(date +'%Y%m%d%H%M')" >> "$GITHUB_ENV"
           else
             echo "status=failure" >> "$GITHUB_OUTPUT"
-            echo "compile failed (rc=$rc)"
+            echo "Build failed (exit=$rc)."
           fi
+          exit "$rc"
 
-          exit $rc
-
-      # 保存构建缓存：四个独立 tag，任一包上传失败不影响其它包
-      #   ${CACHE_PREFIX}-tc-<commit>-<cfgfingerprint>   工具链（只在 miss 时重写）
-      #   ${CACHE_PREFIX}-ccache                       ccache（滚动更新）
-      #   ${CACHE_PREFIX}-dl                           dl（内容有变化才重写）
-      #   ${CACHE_PREFIX}-rust-<hash>                  rust host（只在 miss 时重写）
-      - name: Save build caches (release)
-        if: ${{ !cancelled() }}
+      # Save one archive and upload it as a new asset first. Only after a successful
+      # upload are previous cache assets removed, so a failed upload keeps the old cache.
+      - name: Save unified cache
+        if: ${{ !cancelled() && steps.compile.outputs.status == 'success' && env.SKIP_SAVING != 'true' }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          COMPILE_OK: ${{ steps.compile.outputs.status == 'success' && 'success' || 'failure' }}
         run: |
-          # GitHub 的 run 是 bash -e 执行的：这里任何一条列举命令返回非 0 都会让整节中断，
-          # 结果一个缓存都没写。显式关掉 -e，四段各自判定成败。
-          set +e
-          set -uo pipefail
+          set -euo pipefail
           cd /workdir/openwrt
+          [ "${CACHE_RESTORE_ERROR:-0}" != "1" ] || { echo "Restore had a transport/API error; preserve remote cache."; exit 0; }
 
-          if [ "$CLEAN_CACHE" = "true" ] || [ "$SKIP_SAVING" = "true" ]; then
-            echo "skip saving cache"
-            exit 0
-          fi
-          if [ "$COMPILE_OK" != "success" ]; then
-            echo "编译未成功，本轮不写缓存（避免把半套构建树存进缓存）"
-            exit 0
-          fi
+          WORK=/tmp/cache-build
+          ARCHIVE=/tmp/openwrt-cache.tar.zst
+          rm -rf "$WORK" "$ARCHIVE"
+          mkdir -p "$WORK/payload/toolchain"
 
-          FREE_TMP_MB="$(df -Pm /tmp | awk 'NR==2{print $4}')"
-          FREE_WD_MB="$(df -Pm /workdir | awk 'NR==2{print $4}')"
-          echo "free /tmp=${FREE_TMP_MB}MB /workdir=${FREE_WD_MB}MB"
-          if [ "${FREE_TMP_MB:-0}" -lt 6000 ] || [ "${FREE_WD_MB:-0}" -lt 6000 ]; then
-            echo "::warning::剩余空间不足，跳过本轮打包，保留旧缓存"
-            exit 0
-          fi
-
-          THREADS=$(nproc 2>/dev/null || echo 4)
-          shopt -s nullglob
-
-          pack_zst() {
-            # pack_zst <out> <level> <tar args...>
-            local out="$1" lv="$2"; shift 2
-            local t0 t1
-            t0=$(date +%s)
-            tar -I "zstd -T0 -${lv}" -cf "$out" "$@"
-            if [ $? -ne 0 ]; then
-              echo "::error::pack failed: $out"
-              rm -f "$out"
-              return 1
-            fi
-            t1=$(date +%s)
-            echo "$(basename "$out"): $(du -h "$out" | cut -f1) (packed in $((t1-t0))s)"
-          }
-
-          # 每个 tag 只放一个包：分片、逐片 sha256、--clobber 上传、清理旧分片。
-          # 失败时只删本次涉及的分片，不再清空整个 tag（老逻辑会连带删掉同 tag 的其它包）。
-          push_one() {
-            local tag="$1" title="$2" f="$3"
-            [ -f "$f" ] || return 1
-            local b d need_mb avail_mb
-            b="$(basename "$f")"
-            d="$(mktemp -d)"
-
-            need_mb=$(( $(du -m "$f" | cut -f1) * 2 + 1024 ))
-            avail_mb=$(df -Pm /tmp | awk 'NR==2{print $4}')
-            if [ "${avail_mb:-0}" -lt "$need_mb" ]; then
-              echo "::warning::空间不足 (need=${need_mb}MB avail=${avail_mb}MB)，放弃上传 ${b}"
-              rm -rf "$d"; rm -f "$f"; return 1
-            fi
-
-            split -b 1900M -d -a 3 "$f" "$d/${b}-" || { rm -rf "$d"; return 1; }
-            rm -f "$f"
-            ( cd "$d" && sha256sum "${b}"-* > "${b}.sha256" )
-
-            echo "uploading $(ls "$d" | wc -l) asset(s) -> ${tag}"
-            local ok=0 n=1
-            if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              while [ $n -le 3 ]; do
-                if gh release upload "$tag" -R "$GITHUB_REPOSITORY" --clobber "$d"/*; then ok=1; break; fi
-                n=$((n+1)); sleep 10
-              done
-              if [ $ok = 1 ]; then
-                # 只删同包名、且不在本次集合里的旧分片（新包比旧包小时用）
-                local a
-                while IFS= read -r a; do
-                  [ -n "$a" ] || continue
-                  [ -e "$d/$a" ] && continue
-                  case "$a" in
-                    "${b}"-[0-9][0-9][0-9]) echo "deleting stale part: $a"
-                      gh release delete-asset "$tag" "$a" -R "$GITHUB_REPOSITORY" -y || true ;;
-                  esac
-                done < <(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' 2>/dev/null)
-              fi
-            else
-              while [ $n -le 3 ]; do
-                if gh release create "$tag" -R "$GITHUB_REPOSITORY" \
-                     --title "$title" --notes "date=$(date -u +%FT%TZ)" "$d"/*; then ok=1; break; fi
-                n=$((n+1)); sleep 10
-              done
-            fi
-
-            if [ $ok != 1 ]; then
-              echo "::warning::上传 ${tag} 失败，只删除本次涉及的分片"
-              local a
-              while IFS= read -r a; do
-                [ -n "$a" ] || continue
-                case "$a" in
-                  "${b}"-[0-9][0-9][0-9]|"${b}".sha256)
-                    gh release delete-asset "$tag" "$a" -R "$GITHUB_REPOSITORY" -y || true ;;
-                esac
-              done < <(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' 2>/dev/null)
-            fi
-
-            rm -rf "$d"
-            [ $ok = 1 ] && return 0 || return 1
-          }
-
-          rm -rf /tmp/cacheout && mkdir -p /tmp/cacheout
-
-          # 1) 工具链：只在 miss 时重写。刻意不含 staging_dir/hostpkg ——
-          #    那是 rust 的安装结果，key 与工具链无关，混在一起会让 rust 更新时命中旧 hostpkg。
-          if [ "${TC_HIT:-0}" != "1" ] && [ -n "${TC_TAG:-}" ]; then
-            TC_LIST="$(
-              cd staging_dir && ls -d host tool* 2>/dev/null | grep -v '^hostpkg$'
-            )"
-            if [ -n "$TC_LIST" ] && printf '%s\n' "$TC_LIST" | grep -qE '^toolchain-'; then
-              if pack_zst /tmp/cacheout/toolchain.tar.zst 3 -C staging_dir $TC_LIST; then
-                push_one "$TC_TAG" "OpenWrt toolchain cache (E8450 imm)" /tmp/cacheout/toolchain.tar.zst \
-                  && echo "toolchain cache saved"
-              fi
-            else
-              echo "::warning::staging_dir 缺 host 或 toolchain-*，跳过工具链缓存"
-            fi
-          fi
-
-          # 2) ccache：只在「本轮恢复过」或「本来就没有缓存（首次）」时写回，
-          #    避免用新建的空目录 --clobber 掉原来那份几个 G 的好缓存。
-          CCACHE_DIRS=()
-          [ -d .ccache ] && [ -n "$(ls -A .ccache 2>/dev/null)" ] && CCACHE_DIRS+=(.ccache)
-          [ -d staging_dir/host/ccache ] && CCACHE_DIRS+=(staging_dir/host/ccache)
-          if [ "${#CCACHE_DIRS[@]}" -gt 0 ] \
-             && { [ "${CCACHE_RESTORED:-0}" = "1" ] || [ "${CCACHE_ABSENT:-0}" = "1" ]; }; then
-            if pack_zst /tmp/cacheout/ccache.tar.zst 1 -C /workdir/openwrt "${CCACHE_DIRS[@]}"; then
-              push_one "${CCACHE_TAG}" "OpenWrt ccache (E8450 imm)" /tmp/cacheout/ccache.tar.zst \
-                && echo "ccache cache saved (${CCACHE_DIRS[*]})"
-            fi
+          # Use symlinks in the temporary archive tree and let tar dereference them.
+          # This avoids copying several GiB of cache data before compression.
+          ln -s "$PWD/dl" "$WORK/payload/dl"
+          ln -s "$PWD/.ccache" "$WORK/payload/ccache"
+          if [ -d staging_dir/host ] && compgen -G 'staging_dir/toolchain-*' >/dev/null; then
+            ln -s "$PWD/staging_dir/host" "$WORK/payload/toolchain/host"
+            for d in staging_dir/toolchain-*; do
+              [ -d "$d" ] && ln -s "$PWD/$d" "$WORK/payload/toolchain/$(basename "$d")"
+            done
           else
-            echo "ccache 不写回: dirs=${CCACHE_DIRS[*]:-none} restored=${CCACHE_RESTORED:-0} absent=${CCACHE_ABSENT:-0}"
+            echo "::warning::Toolchain output incomplete; save dl/ccache only."
+          fi
+          {
+            echo "format=1"
+            echo "branch=$REPO_BRANCH"
+            echo "toolchain_fp=${TC_FP:-unknown}"
+            echo "created=$(date -u +%FT%TZ)"
+          } > "$WORK/cache-manifest.txt"
+
+          tar --dereference -C "$WORK" -I 'zstd -T0 -3' -cf "$ARCHIVE" cache-manifest.txt payload
+          zstd -t "$ARCHIVE" >/dev/null
+          SIZE=$(stat -c%s "$ARCHIVE")
+          SIZE_MIB=$(( SIZE / 1024 / 1024 ))
+          echo "Cache archive: ${SIZE_MIB} MiB"
+          # GitHub Release assets must be smaller than 2 GiB. Leave headroom.
+          if [ "$SIZE" -ge 1990000000 ]; then
+            echo "::warning::Archive is too large for one GitHub Release asset; keep previous cache."
+            exit 0
           fi
 
-          # 3) dl：内容有变化才重写（dl 只增不减，指纹相同就没必要重传几百 M）
-          if [ -d dl ]; then
-            CUR_DL_FP=$(find dl -path dl/go-mod-cache -prune -o -type f -printf '%p\t%s\n' 2>/dev/null \
-              | LC_ALL=C sort | sha256sum | cut -c1-32)
-            if [ "$CUR_DL_FP" != "${DL_FP_RESTORED:-}" ] || [ "${DL_ABSENT:-0}" = "1" ] || [ -z "${DL_FP_RESTORED:-}" ]; then
-              if pack_zst /tmp/cacheout/dl.tar.zst 1 -C . --exclude='dl/go-mod-cache' dl; then
-                push_one "${DL_TAG}" "OpenWrt dl cache (E8450 imm)" /tmp/cacheout/dl.tar.zst \
-                  && echo "dl cache saved"
-              fi
-            else
-              echo "dl 无变化，跳过上传 (fp=${CUR_DL_FP})"
-            fi
+          SAFE_BRANCH="${REPO_BRANCH//\//-}"
+          CACHE_TAG="e8450-imm-${SAFE_BRANCH}-cache"
+          ASSET="openwrt-cache-${GITHUB_RUN_ID}.tar.zst"
+
+          cp "$ARCHIVE" "$ASSET"
+          if gh release view "$CACHE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$CACHE_TAG" "$ASSET" -R "$GITHUB_REPOSITORY"
+          else
+            gh release create "$CACHE_TAG" -R "$GITHUB_REPOSITORY" \
+              --title "E8450 ImmortalWrt build cache (${REPO_BRANCH})" \
+              --notes "Rolling unified build cache. Updated: $(date -u +%FT%TZ)" \
+              "$ASSET"
           fi
 
-          # 4) rust host：只在 miss 时重写，且必须四类产物齐全才允许上传，
-          #    避免把缺 rustc / 缺构建树的半套缓存存进去，导致下一轮永远命中不了。
-          if [ "${RUST_ENABLED:-0}" = "1" ] && [ "${RUST_HIT:-0}" != "1" ] && [ -n "${RUST_TAG:-}" ]; then
-            RUST_LIST=()
-            {
-              [ -d staging_dir/hostpkg ] && echo staging_dir/hostpkg
-              [ -d build_dir/hostpkg ] && echo build_dir/hostpkg
-              ls -d build_dir/target-*/host/rustc-* 2>/dev/null
-              ls -d staging_dir/target-*/host/bin/rustc staging_dir/target-*/host/bin/cargo \
-                    staging_dir/target-*/host/bin/rustdoc staging_dir/target-*/host/bin/rustfmt 2>/dev/null
-              ls -d staging_dir/target-*/host/lib/rustlib 2>/dev/null
-              ls -d staging_dir/target-*/host/lib/librustc* staging_dir/target-*/host/lib/libstd-* \
-                    staging_dir/target-*/host/lib/libtest-* staging_dir/target-*/host/lib/libproc_macro* 2>/dev/null
-            } > /tmp/rust_list 2>/dev/null
-
-            rust_ok=1
-            grep -qE '^staging_dir/hostpkg/stamp/\.rust_installed$' /tmp/rust_list || rust_ok=0
-            grep -qE '^build_dir/target-[^/]+/host/rustc-' /tmp/rust_list || rust_ok=0
-            compgen -G 'staging_dir/target-*/host/bin/rustc' >/dev/null 2>&1 || rust_ok=0
-
-            if [ "$rust_ok" != "1" ]; then
-              echo "::error::rust 产物不全（stamp / rustc / 构建树），放弃上传，避免缓存永久失效"
-              echo "--- /tmp/rust_list ---"; cat /tmp/rust_list 2>/dev/null | head -50
-            else
-              if pack_zst /tmp/cacheout/rust-host.tar.zst 1 -C /workdir/openwrt \
-                   $(cat /tmp/rust_list | sed 's/^/.\//'); then
-                push_one "$RUST_TAG" "OpenWrt rust host cache (E8450 imm)" /tmp/cacheout/rust-host.tar.zst \
-                  && echo "rust host cache saved"
-              fi
-            fi
-          elif [ "${RUST_ENABLED:-0}" = "1" ] && [ "${RUST_HIT:-0}" = "1" ]; then
-            echo "rust 命中缓存且未变化，跳过上传"
-          fi
-
-          rm -rf /tmp/cacheout
-
-          # 清理 7 天未使用的旧缓存（按 updated_at：命中的缓存会被 edit/上传刷新时间戳）
-          echo "===== 清理旧缓存 release ====="
-          if command -v jq >/dev/null 2>&1; then
-            gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-              --jq '.[] | [.updated_at, .tag_name] | @tsv' 2>/dev/null \
-              | while IFS=$'\t' read -r updated old_tag; do
-                  case "$old_tag" in
-                    "${TC_TAG:-}"|"${CCACHE_TAG:-}"|"${DL_TAG:-}"|"${RUST_TAG:-}") continue ;;
-                  esac
-                  case "$old_tag" in
-                    "${CACHE_PREFIX}-"*) ;;
-                    *) continue ;;
-                  esac
-                  age=$(( ( $(date +%s) - $(date -d "$updated" +%s) ) / 86400 ))
-                  if [ "$age" -ge 7 ]; then
-                    echo "deleting stale cache release: $old_tag (${age}d)"
-                    gh release delete "$old_tag" -R "$GITHUB_REPOSITORY" -y --cleanup-tag || true
-                  fi
-                done
-          fi
-          echo "===== 清理完毕 ====="
-          exit 0
+          echo "Uploaded $ASSET successfully. Removing older cache assets."
+          gh release view "$CACHE_TAG" -R "$GITHUB_REPOSITORY" --json assets \
+            -q '.assets[].name' | while IFS= read -r old; do
+              case "$old" in
+                openwrt-cache-*.tar.zst)
+                  [ "$old" = "$ASSET" ] && continue
+                  gh release delete-asset "$CACHE_TAG" "$old" -R "$GITHUB_REPOSITORY" -y || true
+                  ;;
+              esac
+            done
+          echo "Unified cache saved."
 
       - name: Upload bin directory
         uses: actions/upload-artifact@v4
@@ -866,20 +484,14 @@ jobs:
         if: ${{ env.UPLOAD_FIRMWARE == 'true' && steps.compile.outputs.status == 'success' }}
         run: |
           set -euo pipefail
-
-          mapfile -t TARGET_DIRS < <(
-            find openwrt/bin/targets -mindepth 2 -maxdepth 2 -type d
-          )
-
-          if [[ "${#TARGET_DIRS[@]}" -ne 1 ]]; then
-            echo "Expected one firmware target directory; found ${#TARGET_DIRS[@]}."
+          mapfile -t TARGET_DIRS < <(find openwrt/bin/targets -mindepth 2 -maxdepth 2 -type d)
+          if [ "${#TARGET_DIRS[@]}" -ne 1 ]; then
+            echo "Expected one target directory, found ${#TARGET_DIRS[@]}"
             printf '%s\n' "${TARGET_DIRS[@]}"
             exit 1
           fi
-
           cd "${TARGET_DIRS[0]}"
           rm -rf packages
-
           echo "FIRMWARE=$PWD" >> "$GITHUB_ENV"
           echo "status=success" >> "$GITHUB_OUTPUT"
 
@@ -890,19 +502,19 @@ jobs:
           name: OpenWrt_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
           path: ${{ env.FIRMWARE }}
 
-      - name: Upload compile logs on failure
-        uses: actions/upload-artifact@v4
+      - name: Upload build logs on failure
         if: failure()
+        uses: actions/upload-artifact@v4
         with:
           name: openwrt-build-logs
           path: |
             openwrt/logs/
             openwrt/.config
 
-      - name: Delete workflow runs
-        uses: GitRML/delete-workflow-runs@main
+      - name: Delete old workflow runs
         if: always()
         continue-on-error: true
+        uses: GitRML/delete-workflow-runs@main
         with:
           retain_days: 1
           keep_minimum_runs: 3
